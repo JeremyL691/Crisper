@@ -663,14 +663,20 @@ final class PanelCanvas {
     }
 
     private weak var linkScreen: NSScreen?
+    private var linkDisplayID: CGDirectDisplayID?
+    private var linkMaxFPS: Int = 0
 
     /// Re-sync the spring's display link to the screen the panel is on now.
-    func retargetLinkIfNeeded() {
-        guard let panel, let screen = panel.screen, let v = panel.contentView,
-              screen !== linkScreen else { return }
+    func retargetLinkIfNeeded(force: Bool = false) {
+        guard let panel, let screen = panel.screen, let v = panel.contentView else { return }
+        let displayID = screen.displayID
+        let fps = screen.maximumFramesPerSecond
+        guard force || screen !== linkScreen || displayID != linkDisplayID || fps != linkMaxFPS else { return }
         spring.retarget(view: v)
         linkScreen = screen
-        PanelCanvas.log.log("link fps=\(screen.maximumFramesPerSecond)")
+        linkDisplayID = displayID
+        linkMaxFPS = fps
+        PanelCanvas.log.log("link fps=\(fps)")
     }
 
     /// Stops vsync wakeups while hidden (idle ticks aren't free at 60-165Hz).

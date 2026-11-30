@@ -16,7 +16,7 @@ final class MenuPanel: NSPanel {
 
 @MainActor
 class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
-    private static let log = Logger(subsystem: "com.crisper.app", category: "app")
+    static let log = Logger(subsystem: "com.crisper.app", category: "app")
     private var wakeObservers: [NSObjectProtocol] = []
     /// Coalesces the wake chain: a full system wake posts didWake and
     /// screensDidWake both, and one pass covers both.
@@ -56,10 +56,18 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var statusBarMetricView: StatusBarMetricView?
     private var signalSources: [DispatchSourceSignal] = []
     private var panel: MenuPanel?
-    /// The panel is NEVER ordered out once warmed: taking the backdrop surface
-    /// off screen replays WindowServer's materialize bloom. Hidden = alpha 0 +
-    /// click-through instead; isVisible stays true, so track shown-ness ourselves.
-    private var isPanelShown = false
+    /// Pure state machine governing open/close visibility, fade-completion
+    /// generation checks, and sleep/display-reconfig surface renewal. Closed
+    /// panels are ordered out after fade-out so WindowServer never retains a
+    /// stale compositor surface across display hotplugs or Smart Dummy teardown.
+    private var panelLifecycle = PanelLifecycleState()
+    private var isPanelShown: Bool { panelLifecycle.isShown }
+    /// Guards `windowDidResignKey` while an open panel temporarily orders out
+    /// and back in during a display-reconfiguration or wake surface renewal.
+    private var isRenewingPanelSurface = false
+    /// Fallback timer in case macOS 27's private `_requestExpandedInterfaceSession`
+    /// never invokes `statusItem(_:didBegin:)`.
+    private var sessionFallbackWorkItem: DispatchWorkItem?
     /// Mirrors external state changes (Control Center, brightness keys, other
     /// apps) into the sliders while the panel is open. Started by showPanel,
     /// cancelled by closePanel.
@@ -136,9 +144,12 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 forName: name,
                 object: nil,
                 queue: .main
-            ) { _ in
+            ) { [weak self] _ in
                 // Delivered on `queue: .main`, so the main actor is current.
-                MainActor.assumeIsolated { ResolutionService.shared.snapshotModesForSleep() }
+                MainActor.assumeIsolated {
+                    ResolutionService.shared.snapshotModesForSleep()
+                    self?.handlePanelForSleep()
+                }
             })
         }
 
@@ -162,26 +173,16 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         SystemMonitorService.shared.start()
         setupStatusItem()
 
-        // Re-anchor the open panel when screens change: switching the main
-        // display re-origins global coordinates, which would otherwise leave
-        // the panel floating at a stale position.
+        // Re-anchor and renew an open panel (or flush a lingering mid-fade window)
+        // when screens change: display hotplugs and Smart Dummy teardown can detach
+        // an ordered-in window from WindowServer's physical display scanout.
         screenObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.didChangeScreenParametersNotification,
             object: nil,
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor in
-                guard let self, self.isPanelShown, self.panel != nil else { return }
-                // A display connect/disconnect fires a storm of these with garbage
-                // mid-flight geometry (a virtual display can transiently read as
-                // NSScreen.main). Debounce to re-anchor ONCE, after the storm settles.
-                self.repositionWorkItem?.cancel()
-                let work = DispatchWorkItem { [weak self] in
-                    guard let self, self.isPanelShown, let p = self.panel else { return }
-                    self.positionPanel(p, preferOrigin: true)
-                }
-                self.repositionWorkItem = work
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.4, execute: work)
+                self?.handleScreenParametersChanged()
             }
         }
 
@@ -255,8 +256,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func pollExternalState() {
-        // isVisible is always true (see isPanelShown); alphaValue is the real shown state.
-        guard isPanelShown, let p = panel, p.alphaValue > 0 else { return }
+        guard isPanelShown, let p = panel, p.isVisible, p.alphaValue > 0 else { return }
         // Don't fight the user's own adjustments (or busy the DDC bus mid-drag).
         if let last = BrightnessService.shared.lastManualAdjustDate,
            Date().timeIntervalSince(last) < 3 { return }
@@ -312,6 +312,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 // The refresh also re-disconnects any display macOS re-enabled on wake:
                 // it runs reconcile, which puts a remembered disconnect back.
                 dm.refreshDisplays()
+                self?.reconcilePanelSurfaceAfterWake()
                 try? await Task.sleep(nanoseconds: 500_000_000)
                 // WindowServer keeps settling for seconds after wake: ICC restore and
                 // link retraining can clobber a freshly applied transfer table (#25).
@@ -339,7 +340,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 // Re-establish EDR boost overlays (Metal drawables and HDR
                 // mode may not survive sleep).
                 BrightnessBoostService.shared.reapplyAll()
-                self?.renewPanelSurface()
+                self?.reconcilePanelSurfaceAfterWake()
             }
         }
     }
@@ -398,9 +399,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private var isWarmed = false
-    /// False until the panel has been shown once this launch. The first show fades
-    /// in to mask one-time on-screen costs; later shows are instant.
-    private var hasShownOnce = false
 
     /// Split-canvas resize engine and the shared section state (docs/panel-resize.md).
     private let canvas = PanelCanvas()
@@ -458,9 +456,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         // toggled in PanelCanvas); the black line lives on the shadow twin.
         // See docs/panel-resize.md (Shadow twin).
         shell.layer?.borderColor = NSColor.white.withAlphaComponent(0.25).cgColor
-        // macOS 26 Liquid Glass, the material Control Center panels use. Its
-        // materialize bloom plays only once, here during hidden warm-up; the
-        // panel never orders out afterwards.
+        // macOS 26 Liquid Glass, the material Control Center panels use.
         let backdrop: NSView
         if #available(macOS 26.0, *) {
             let glass = NSGlassEffectView(frame: shell.bounds)
@@ -498,15 +494,15 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         rebuildBlocksIfNeeded(force: true)
         wireCanvasSubscriptions()
 
-        // Bring the surface on screen invisibly so the backdrop's one-time
-        // materialize animation plays now, while nobody can see it, and every
-        // block paints once (no first reveal is ever a first paint).
+        // Bring the surface on screen invisibly once so every block completes its
+        // first layout/draw pass (no first reveal is ever a first paint), then
+        // order out so the closed panel holds no WindowServer surface while idle.
         p.alphaValue = 0
         p.ignoresMouseEvents = true
         p.orderFrontRegardless()
         canvas.prePaint()
-        // Warm-up done, panel hidden: no vsync ticks until the first open.
         canvas.parkSpring()
+        p.orderOut(nil)
     }
 
     /// Displays that get their own section, in panel order (screen the panel
@@ -726,9 +722,17 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     @objc private func togglePanel() {
-        if isPanelShown {
+        let windowVisible = panel?.isVisible ?? false
+        switch panelLifecycle.handleToggle(windowVisible: windowVisible, usesSession: usesStatusItemSession) {
+        case .close:
             closePanel()
-        } else if !(usesStatusItemSession && requestStatusItemSession()) {
+        case .requestSession(let generation):
+            if requestStatusItemSession() {
+                scheduleSessionFallback(for: generation)
+            } else {
+                showPanel()
+            }
+        case .showDirectly:
             showPanel()
         }
     }
@@ -744,55 +748,48 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     /// Anchors the panel under the status item on whatever screen it lives on.
-    /// Called on open and whenever screen parameters change (e.g. the main
-    /// display switching re-origins global coordinates).
+    /// Guards against macOS 27 overflow parking (`y = -33`), missing button
+    /// windows, and stale coordinates from removed monitors.
     private func positionPanel(_ p: MenuPanel, preferOrigin: Bool = false) {
-        guard let btnWindow = statusItem?.button?.window else { return }
-        let btnFrame = btnWindow.frame
-        let btnScreen = btnWindow.screen ?? NSScreen.main
-        var screen = btnScreen
-        var anchorMidX = btnFrame.midX
-        var topY = btnFrame.minY - 1
-        // macOS 27's status item window reaches 3pt past the menu bar, so anchor
-        // to the bar's own bottom edge instead, when there is one.
-        if SystemLook.isMacOS27OrLater, let screen = btnScreen,
-           screen.frame.maxY - screen.visibleFrame.maxY > 1 {
-            topY = screen.visibleFrame.maxY - 1
+        let nsScreens = NSScreen.screens
+        let thickness = NSStatusBar.system.thickness
+        let metrics = nsScreens.map {
+            PanelScreenMetrics(
+                displayID: $0.displayID,
+                uuid: displayUUID(for: $0.displayID),
+                frame: $0.frame,
+                visibleFrame: $0.visibleFrame,
+                menuBarThickness: thickness
+            )
         }
-        // After a reconnect storm, prefer the display the panel was opened on if
-        // it's online again. The menu bar mirrors across displays, so mirror the
-        // status item's offset from the right edge onto the origin screen.
-        if preferOrigin,
-           let uuid = panelOriginDisplayUUID,
-           let bs = btnScreen,
-           let origin = NSScreen.screens.first(where: { displayUUID(for: $0.displayID) == uuid }),
-           origin != bs {
-            screen = origin
-            anchorMidX = origin.frame.maxX - (bs.frame.maxX - btnFrame.midX)
-            topY = origin.visibleFrame.maxY - 1
-        }
-        displayManager.activePanelDisplayID = screen?.displayID
-        let width = canvas.width
-        var x = anchorMidX - width / 2
-        if let vis = screen?.visibleFrame {
-            x = min(max(x, vis.minX + 8), vis.maxX - width - 8)
-        }
-        if let vis = screen?.visibleFrame {
-            // Cap like the native Wi-Fi panel: grow to ~80% of the drop below
-            // the status item, then scroll, leaving real breathing room at
-            // the screen bottom instead of touching it.
-            PanelMetrics.maxContentHeight = max(400, (topY - vis.minY) * 0.8)
-        }
-        canvas.setAnchor(topY: topY, x: x)
+        let btnWindow = statusItem?.button?.window
+        let btnScreenIndex = btnWindow?.screen.flatMap { screen in nsScreens.firstIndex(where: { $0 === screen }) }
+        let mainScreenIndex = NSScreen.main.flatMap { screen in nsScreens.firstIndex(where: { $0 === screen }) }
+        let input = PanelAnchorInput(
+            buttonFrame: btnWindow?.frame,
+            buttonScreenIndex: btnScreenIndex,
+            screens: metrics,
+            mainScreenIndex: mainScreenIndex,
+            mouseLocation: NSEvent.mouseLocation,
+            preferOriginUUID: preferOrigin ? panelOriginDisplayUUID : nil,
+            panelWidth: canvas.width,
+            isMacOS27OrLater: SystemLook.isMacOS27OrLater
+        )
+        guard let anchor = PanelAnchorGeometry.resolve(input) else { return }
+        displayManager.activePanelDisplayID = anchor.displayID
+        PanelMetrics.maxContentHeight = anchor.maxContentHeight
+        canvas.setAnchor(topY: anchor.topY, x: anchor.x)
         canvas.snapToTargets()
     }
 
     private func showPanel() {
+        sessionFallbackWorkItem?.cancel()
+        sessionFallbackWorkItem = nil
         // Content stays alive across opens (warm is a no-op after the first
-        // call) so nothing mounts or animates in at open time; per-open state
-        // refresh happens below instead.
+        // call) so nothing mounts at open time; per-open state refresh runs below.
         warmPanel()
         guard let p = panel else { return }
+        let plan = panelLifecycle.beginShow(windowVisible: p.isVisible)
 
         // Kicks the refresh of everything that can drift while closed, NOW at
         // the click: reads run off the main thread and land during the fade-in,
@@ -802,10 +799,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         // Native menus appear at full size with all content visible at once;
         // only size changes AFTER opening animate.
         positionPanel(p)
-        canvas.retargetLinkIfNeeded()
-        canvas.wakeSpring()
         // The display order can differ per open (panel-screen-first sort);
-        // rebuild happens hidden, before the fade.
+        // rebuild happens hidden, before ordering in and fading.
         rebuildBlocksIfNeeded()
         // Remember where this open happened (fresh each open; the menu bar the
         // user clicked is the anchor, not wherever a previous open ended up).
@@ -817,19 +812,24 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         canvas.refreshAppearance()
 
         p.ignoresMouseEvents = false
-        // First open only: fade in briefly so one-time on-screen costs (Liquid
-        // Glass materialize bloom, first rasterization) play under the fade
-        // rather than glitching in visibly. Later opens stay instant.
-        let appearDuration: TimeInterval = hasShownOnce ? 0 : 0.12
-        hasShownOnce = true
+        if plan.needsOrderIn {
+            p.alphaValue = 0
+            p.orderFrontRegardless()
+            p.displayIfNeeded()
+        } else {
+            p.orderFrontRegardless()
+        }
+        // Retarget after ordering in so panel.screen is resolved on the live display.
+        canvas.retargetLinkIfNeeded()
+        canvas.wakeSpring()
+        p.makeKey()
+        // Brief ease-out fade masks Liquid Glass materialize bloom on fresh
+        // order-in and smoothly reverses an in-flight close fade on reopen.
         NSAnimationContext.runAnimationGroup { ctx in
-            ctx.duration = appearDuration
+            ctx.duration = plan.appearDuration
             ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
             p.animator().alphaValue = 1
         }
-        p.orderFrontRegardless()
-        p.makeKey()
-        isPanelShown = true
         SystemMonitorService.shared.setPanelVisible(true)
         // The panel carries brightness and volume on its own sliders, so the
         // OSD stays away while it is open.
@@ -894,9 +894,12 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
-    private func closePanel() {
-        guard let p = panel, isPanelShown else { return }
-        isPanelShown = false
+    private func closePanel(animated: Bool = true) {
+        repositionWorkItem?.cancel()
+        repositionWorkItem = nil
+        sessionFallbackWorkItem?.cancel()
+        sessionFallbackWorkItem = nil
+        guard let p = panel, let plan = panelLifecycle.beginClose(animated: animated) else { return }
         SystemMonitorService.shared.setPanelVisible(false)
         endStatusItemSession()
         BrightnessHUDService.shared.suppressed = false
@@ -905,113 +908,32 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         canvas.parkSpring()
         externalStatePollTask?.cancel()
         externalStatePollTask = nil
-        // Hide with a quick fade, like native menus; never order out (see
-        // isPanelShown comment). Click-through is immediate.
-        p.ignoresMouseEvents = true
-        NSAnimationContext.runAnimationGroup({ ctx in
-            ctx.duration = 0.18
-            ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
-            p.animator().alphaValue = 0
-        }, completionHandler: { [weak self] in
-            // Hidden now: tell the content to collapse its tool/nav sections so the
-            // next open is fresh. Skip if the panel was reopened during the fade.
-            // Animation completion runs on the main thread.
-            MainActor.assumeIsolated {
-                guard let self, !self.isPanelShown else { return }
-                NotificationCenter.default.post(name: .crispPanelDidClose, object: nil)
-            }
-        })
         if let monitor = clickMonitor {
             NSEvent.removeMonitor(monitor)
             clickMonitor = nil
         }
-    }
-}
-
-// MARK: - Legacy import & migration
-
-extension AppDelegate {
-    /// One-time non-destructive import of Crisp (`com.crisp.app`) preferences into Crisper's
-    /// standard defaults, excluding legacy multi-virtual-display and migration sentinel keys.
-    @discardableResult
-    static func importCrispDefaultsIfNeeded() -> Bool {
-        let defaults = UserDefaults.standard
-        guard !defaults.bool(forKey: "crisper.didImportFromCrisp") else { return false }
-        if !defaults.bool(forKey: "crisper.didImportDefaultsFromCrisp") {
-            let excludedKeys: Set<String> = ["crisp.VirtualDisplayConfigs", "crisp.didMigrateLegacyDefaults"]
-            if let crispDomain = defaults.persistentDomain(forName: "com.crisp.app") {
-                for (key, value) in crispDomain where !excludedKeys.contains(key)
-                    && !key.hasPrefix("SU") && !key.hasPrefix("NS") && !key.hasPrefix("Apple") {
-                    if defaults.object(forKey: key) == nil { defaults.set(value, forKey: key) }
-                }
-            } else if let crispSuite = UserDefaults(suiteName: "com.crisp.app") {
-                for (key, value) in crispSuite.dictionaryRepresentation()
-                where (key.hasPrefix("crisp.") || key.hasPrefix("fd.")) && !excludedKeys.contains(key) {
-                    if defaults.object(forKey: key) == nil { defaults.set(value, forKey: key) }
-                }
+        // Click-through is immediate; order out once hidden so WindowServer
+        // drops the compositor surface instead of letting it go stale while closed.
+        p.ignoresMouseEvents = true
+        if plan.orderOutImmediately {
+            p.alphaValue = 0
+            p.orderOut(nil)
+            NotificationCenter.default.post(name: .crispPanelDidClose, object: nil)
+            return
+        }
+        NSAnimationContext.runAnimationGroup({ ctx in
+            ctx.duration = plan.fadeDuration
+            ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            p.animator().alphaValue = 0
+        }, completionHandler: { [weak self] in
+            // Hidden now: order out cleanly and collapse tool/nav sections unless
+            // a newer open/close transition superseded this fade.
+            MainActor.assumeIsolated {
+                guard let self, self.panelLifecycle.shouldFinalizeClose(generation: plan.generation) else { return }
+                p.orderOut(nil)
+                NotificationCenter.default.post(name: .crispPanelDidClose, object: nil)
             }
-            defaults.set(true, forKey: "crisper.didImportDefaultsFromCrisp")
-        }
-        let fm = FileManager.default
-        guard let appSupport = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else {
-            return false
-        }
-        do {
-            try importCrispPresets(in: appSupport, using: fm)
-        } catch {
-            log.error("Could not import Crisp presets: \(error.localizedDescription, privacy: .public)")
-            return false
-        }
-        defaults.set(true, forKey: "crisper.didImportFromCrisp")
-        return true
-    }
-
-    private static func importCrispPresets(in appSupport: URL, using fm: FileManager) throws {
-        let source = appSupport.appendingPathComponent("Crisp/presets.json")
-        let destinationDirectory = appSupport.appendingPathComponent("Crisper", isDirectory: true)
-        let destination = destinationDirectory.appendingPathComponent("presets.json")
-        var sourceStat = stat()
-        if stat(source.path, &sourceStat) != 0 {
-            let err = errno
-            if err == ENOENT || err == ENOTDIR || err == ELOOP { return }
-            throw POSIXError(POSIXErrorCode(rawValue: err) ?? .EIO)
-        }
-        guard (sourceStat.st_mode & S_IFMT) == S_IFREG else {
-            log.notice("Skipping Crisp presets import: source is not a regular file")
-            return
-        }
-        let resolvedSource = source.resolvingSymlinksInPath()
-        var resolvedStat = stat()
-        guard stat(resolvedSource.path, &resolvedStat) == 0,
-              (resolvedStat.st_mode & S_IFMT) == S_IFREG else { return }
-        var destStat = stat()
-        if lstat(destination.path, &destStat) == 0 { return }
-        let destErr = errno
-        if destErr != ENOENT && destErr != ENOTDIR {
-            throw POSIXError(POSIXErrorCode(rawValue: destErr) ?? .EIO)
-        }
-        try fm.createDirectory(at: destinationDirectory, withIntermediateDirectories: true)
-        do {
-            try fm.copyItem(at: resolvedSource, to: destination)
-        } catch let error as CocoaError where error.code == .fileWriteFileExists {
-            return
-        }
-    }
-
-    /// One-time migration of legacy `fd.*` UserDefaults keys into the `crisp.*`
-    /// namespace, idempotent via a sentinel flag so existing installs keep their
-    /// settings instead of resetting to defaults.
-    @discardableResult
-    static func migrateLegacyDefaultsNamespace() -> Bool {
-        let defaults = UserDefaults.standard
-        guard !defaults.bool(forKey: "crisp.didMigrateLegacyDefaults") else { return false }
-        for (key, value) in defaults.dictionaryRepresentation() where key.hasPrefix("fd.") {
-            let newKey = "crisp." + key.dropFirst(3)
-            if defaults.object(forKey: newKey) == nil { defaults.set(value, forKey: newKey) }
-            defaults.removeObject(forKey: key)
-        }
-        defaults.set(true, forKey: "crisp.didMigrateLegacyDefaults")
-        return true
+        })
     }
 }
 
@@ -1277,34 +1199,94 @@ extension AppDelegate {
         return p
     }
 
-    /// After a wake, the panel that sat at alpha 0 through the display sleep can
-    /// open with no WindowServer surface (invisible, still takes clicks) or a
-    /// faint one, while Control Center draws fine. An order-out and order-in
-    /// while hidden gives it a fresh surface; the materialize bloom plays at
-    /// alpha 0, as in the warm-up. The log lines say whether a surface was there.
-    private func renewPanelSurface() {
-        guard let p = panel, !isPanelShown else { return }
-        let before = Self.windowHasSurface(p)
-        p.orderOut(nil)
-        p.orderFrontRegardless()
-        p.display()
-        Self.log.notice("panel surface renewed after wake, surface before: \(before, privacy: .public)")
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
-            Self.log.notice("panel surface after renewal: \(Self.windowHasSurface(p), privacy: .public)")
+    /// Closes an open panel (or flushes a mid-fade window) before display/system
+    /// sleep so it never sits ordered-in through display teardown.
+    private func handlePanelForSleep() {
+        guard let p = panel else { return }
+        switch panelLifecycle.handleSleep(windowVisible: p.isVisible) {
+        case .closeImmediately:
+            closePanel(animated: false)
+        case .orderOutLingeringWindow:
+            p.alphaValue = 0
+            p.orderOut(nil)
+        case .none, .renewOpenSurface:
+            break
         }
     }
 
-    /// Whether WindowServer can make an image of the window (no permission is
-    /// needed for our own windows). Through dlsym because the API is deprecated
-    /// and warnings are errors; ScreenCaptureKit would ask for Screen Recording.
-    private static func windowHasSurface(_ window: NSWindow) -> Bool {
-        typealias CreateImage = @convention(c)
-            (CGRect, CGWindowListOption, CGWindowID, CGWindowImageOption) -> Unmanaged<CGImage>?
-        guard let sym = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "CGWindowListCreateImage") else { return false }
-        let create = unsafeBitCast(sym, to: CreateImage.self)
-        let image = create(.null, .optionIncludingWindow, CGWindowID(window.windowNumber), [.boundsIgnoreFraming])
-        image?.release()
-        return image != nil
+    /// Renews an open panel's WindowServer surface after a display hotplug /
+    /// Smart Dummy teardown storm settles, or finishes hiding any lingering
+    /// mid-fade window.
+    private func handleScreenParametersChanged() {
+        guard let p = panel else { return }
+        repositionWorkItem?.cancel()
+        repositionWorkItem = nil
+        switch panelLifecycle.handleDisplayReconfiguration(windowVisible: p.isVisible) {
+        case .renewOpenSurface:
+            let work = DispatchWorkItem { [weak self] in
+                guard let self, let panel = self.panel, self.isPanelShown else { return }
+                self.renewOpenPanelSurface(panel, preferOrigin: true)
+            }
+            repositionWorkItem = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4, execute: work)
+        case .orderOutLingeringWindow:
+            p.alphaValue = 0
+            p.orderOut(nil)
+        case .none, .closeImmediately:
+            break
+        }
+    }
+
+    /// Reconciles the panel after system/display wake: renews an open panel's
+    /// surface on the settled display or flushes any lingering hidden window.
+    private func reconcilePanelSurfaceAfterWake() {
+        guard let p = panel else { return }
+        switch panelLifecycle.handleWake(windowVisible: p.isVisible) {
+        case .renewOpenSurface:
+            renewOpenPanelSurface(p, preferOrigin: true)
+        case .orderOutLingeringWindow:
+            p.alphaValue = 0
+            p.orderOut(nil)
+        case .none, .closeImmediately:
+            break
+        }
+    }
+
+    /// Cycles orderOut -> reposition -> orderFrontRegardless for a panel that
+    /// stayed open across a display reconfiguration or wake so WindowServer
+    /// re-attaches a fresh compositor surface to the live display.
+    private func renewOpenPanelSurface(_ p: MenuPanel, preferOrigin: Bool) {
+        guard isPanelShown else { return }
+        isRenewingPanelSurface = true
+        defer { isRenewingPanelSurface = false }
+        p.orderOut(nil)
+        positionPanel(p, preferOrigin: preferOrigin)
+        rebuildBlocksIfNeeded()
+        canvas.refreshAppearance()
+        p.alphaValue = 1
+        p.ignoresMouseEvents = false
+        p.orderFrontRegardless()
+        p.displayIfNeeded()
+        canvas.retargetLinkIfNeeded(force: true)
+        canvas.wakeSpring()
+        p.makeKey()
+        Self.log.notice("open panel surface renewed after display/wake reconfiguration")
+    }
+
+    private func scheduleSessionFallback(for generation: UInt64) {
+        sessionFallbackWorkItem?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.sessionFallbackWorkItem = nil
+            guard self.panelLifecycle.shouldFallbackOpen(
+                forSessionGeneration: generation,
+                hasActiveSession: self.hasStatusItemSession
+            ) else { return }
+            Self.log.notice("expanded interface session did not begin; opening panel directly")
+            self.showPanel()
+        }
+        sessionFallbackWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + PanelLifecycleState.sessionFallbackDelay, execute: work)
     }
 }
 
@@ -1313,6 +1295,7 @@ extension AppDelegate {
 extension AppDelegate {
     func windowDidResignKey(_ notification: Notification) {
         if (notification.object as? MenuPanel) === panel {
+            if isRenewingPanelSurface { return }
             // Don't dismiss while our own admin auth dialog is up: it steals key
             // as it appears (the HiDPI override install prompt). Same for a
             // tracking menu or an in-panel confirmation alert, which take key.
@@ -1382,11 +1365,15 @@ extension AppDelegate {
 @available(macOS 27.0, *)
 extension AppDelegate: @MainActor NSStatusItemExpandedInterfaceDelegate {
     func statusItem(_ statusItem: NSStatusItem, didBegin session: NSStatusItemExpandedInterfaceSession) {
+        sessionFallbackWorkItem?.cancel()
+        sessionFallbackWorkItem = nil
         // Opened by a hotkey or a right click, the panel is up without a session;
-        // a left click then closes it, as it always has.
-        if isPanelShown {
+        // a left click then closes it, as it always has. If `isPanelShown` ever
+        // desynced from window visibility, recover cleanly and show.
+        switch panelLifecycle.handleSessionDidBegin(windowVisible: panel?.isVisible ?? false) {
+        case .close:
             closePanel()
-        } else {
+        case .show:
             showPanel()
         }
     }

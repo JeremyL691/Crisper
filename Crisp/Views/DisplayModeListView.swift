@@ -478,7 +478,7 @@ final class DisplayModeController: ObservableObject {
                     }
                 }
                 // The blank/auth prompt can steal key focus, greying the switch; re-key the panel.
-                if let panel = NSApp.windows.first(where: { $0 is MenuPanel }), panel.isVisible {
+                if let panel = NSApp.windows.first(where: { $0 is MenuPanel }), panel.isVisible, panel.alphaValue > 0 {
                     panel.makeKey()
                 }
                 // The reconnect rebuilt this display's row; ask the menu to re-expand it and

@@ -106,6 +106,7 @@ targets:
       - path: Crisp/Models/PrivilegedHelperCommand.swift
       - path: Crisp/Models/PhysicalDisplayReconnectPolicy.swift
       - path: Crisp/Models/CrispctlInstallCommand.swift
+      - path: Crisp/Models/PanelLifecyclePolicy.swift
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.crisper.tests
