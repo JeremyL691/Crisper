@@ -280,7 +280,12 @@ final class PhysicalDisplayToggleService: ObservableObject {
     }
 
     private func enumeratedDisplays() -> [PhysicalDisplayReconnectPolicy.EnumeratedDisplay] {
-        allDisplaysIncludingDisabled().map { .init(id: $0, cgUUID: cgUUID(for: $0)) }
+        allDisplaysIncludingDisabled().map { id in
+            let hw = PhysicalDisplayReconnectPolicy.sanitizedHardwareIdentity(
+                vendor: CGDisplayVendorNumber(id), product: CGDisplayModelNumber(id), serial: CGDisplaySerialNumber(id)
+            )
+            return .init(id: id, cgUUID: cgUUID(for: id), hardwareIdentity: hw)
+        }
     }
 
     private func uuid(for displayID: CGDirectDisplayID) -> String {
@@ -493,23 +498,27 @@ final class PhysicalDisplayToggleService: ObservableObject {
         defer { reconnectInFlight.remove(uuid) }
         let record = disconnected[index]
         if onlineID(for: uuid) == nil {
-            guard let targetID = reconnectTarget(for: record, rescuingBlackout: !byUser) else {
-                return .failure(.displayNotFound)
-            }
+            let candidates = reconnectTargets(for: record, rescuingBlackout: !byUser)
+            guard !candidates.isEmpty else { return .failure(.displayNotFound) }
             let prevRequested = setReconnectRequestedIfNeeded(uuid: uuid, byUser: byUser)
-            Self.log.notice("reconnect requested: \(uuid, privacy: .public) id \(targetID, privacy: .public)")
-            let result = await setEnabled(true, displayID: targetID)
-            if case .failure(.timedOut) = result {
-                watchLateReconnect(uuid, byUser: byUser)
-                return .failure(.timedOut)
-            }
-            guard case .success = result else {
-                restoreReconnectRequested(uuid: uuid, previous: prevRequested)
-                return result
-            }
-            guard await verifyBackOnline(uuid: uuid, timeout: 2.0) else {
-                watchLateReconnect(uuid, byUser: byUser)
-                return .failure(.timedOut)
+            let outcome = await PhysicalDisplayReconnectPolicy.enableFirstReachable(
+                candidates: candidates,
+                attempt: { id in
+                    Self.log.notice("reconnect requested: \(uuid, privacy: .public) id \(id, privacy: .public)")
+                    return await self.setEnabled(true, displayID: id)
+                },
+                shouldFallback: { if case .configurationFailed = $0 { return true }; return false }
+            )
+            let result = outcome?.result ?? .failure(.displayNotFound)
+            switch result {
+            case .failure(.timedOut):
+                watchLateReconnect(uuid, byUser: byUser); return .failure(.timedOut)
+            case .failure:
+                restoreReconnectRequested(uuid: uuid, previous: prevRequested); return result
+            case .success:
+                guard await verifyBackOnline(uuid: uuid, timeout: 2.0) else {
+                    watchLateReconnect(uuid, byUser: byUser); return .failure(.timedOut)
+                }
             }
         }
         if byUser, record.isBuiltin == true, SettingsService.shared.disconnectBuiltinWhenDocked {
@@ -561,16 +570,12 @@ final class PhysicalDisplayToggleService: ObservableObject {
         allDisplaysIncludingDisabled().first { cgUUID(for: $0) == record.uuid }
     }
 
-    private func reconnectTarget(for record: DisconnectedDisplay, rescuingBlackout: Bool) -> CGDirectDisplayID? {
-        let otherDisconnectedIDs = Set(disconnected.lazy.filter { $0.uuid != record.uuid }.map(\.displayID))
-        return PhysicalDisplayReconnectPolicy.resolveTargetID(
-            recordDisplayID: record.displayID,
-            recordUUID: record.uuid,
-            enumerated: enumeratedDisplays(),
-            onlineIDs: onlineDisplayIDs(),
-            otherDisconnectedIDs: otherDisconnectedIDs,
-            rescuingBlackout: rescuingBlackout,
-            screensAsleep: screensAsleep,
+    private func reconnectTargets(for record: DisconnectedDisplay, rescuingBlackout: Bool) -> [CGDirectDisplayID] {
+        let others = Set(disconnected.lazy.filter { $0.uuid != record.uuid && $0.displayID != kCGNullDirectDisplay }.map(\.displayID))
+        return PhysicalDisplayReconnectPolicy.resolveTargetCandidates(
+            record: .init(displayID: record.displayID, uuid: record.uuid, hardwareIdentity: record.hardwareIdentity),
+            enumerated: enumeratedDisplays(), onlineIDs: onlineDisplayIDs(), otherDisconnectedIDs: others,
+            rescuingBlackout: rescuingBlackout, screensAsleep: screensAsleep,
             activeDisplayCount: rescuingBlackout ? phantomAwareActiveDisplayCount() : 0
         )
     }
@@ -770,6 +775,7 @@ final class PhysicalDisplayToggleService: ObservableObject {
             if refused { park(disconnected[idx]) }
             disconnected.remove(at: idx)
         } else {
+            clearStaleDisplayID(liveID, excluding: recordUUID)
             disconnected[idx].displayID = liveID
             if let liveIdentity { disconnected[idx].hardwareIdentity = liveIdentity }
         }
@@ -1194,7 +1200,14 @@ extension PhysicalDisplayToggleService {
     /// How long a timed-out change is watched before the record is left as it is.
     private static let lateCommitWindow: TimeInterval = 30
 
+    private func clearStaleDisplayID(_ id: CGDirectDisplayID, excluding uuid: String) {
+        PhysicalDisplayReconnectPolicy.clearConflictingDisplayIDs(
+            in: &disconnected, claimedDisplayID: id, claimingUUID: uuid, uuid: \.uuid, displayID: \.displayID
+        )
+    }
+
     private func remember(_ snapshot: DisconnectedDisplay) {
+        clearStaleDisplayID(snapshot.displayID, excluding: snapshot.uuid)
         disconnected.removeAll { $0.uuid == snapshot.uuid }
         disconnected.append(snapshot)
         saveDesired()
@@ -1296,7 +1309,8 @@ extension PhysicalDisplayToggleService {
             .sorted { wasBuiltin($0.0, id: $0.1) && !wasBuiltin($1.0, id: $1.1) }
 
         for (record, resolvedID) in candidates {
-            let candidateIDs = resolvedID == record.displayID ? [resolvedID] : [resolvedID, record.displayID]
+            let hw = reconnectTargets(for: record, rescuingBlackout: true)
+            let candidateIDs = hw.isEmpty ? [resolvedID, record.displayID].filter { $0 != kCGNullDirectDisplay } : hw
             for targetID in candidateIDs {
                 var config: CGDisplayConfigRef?
                 guard CGBeginDisplayConfiguration(&config) == .success, let cfg = config else { continue }
