@@ -182,10 +182,12 @@ final class KeepAwakeService: ObservableObject {
     /// without declaring user activity, so overnight maintenance wakes do not light the screen.
     func syncForPowerWake(reason: String) {
         evaluate(reason: reason, trigger: .powerSourceChange)
+        ClamshellGuardService.shared.verifySystemSleepDisabledIfNeeded()
     }
 
     func syncForSystemWake(reason: String) {
         evaluate(reason: reason, trigger: .systemWake)
+        ClamshellGuardService.shared.verifySystemSleepDisabledIfNeeded()
     }
 
     // MARK: - Evaluation & Assertions

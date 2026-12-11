@@ -51,6 +51,7 @@ final class ClamshellGuardService: ObservableObject {
 
     private var leaseArbiter = ClamshellLeaseArbiter()
     private let crashGuard = SleepDisableCrashGuard()
+    private var driftMonitor: ClamshellSleepDriftMonitor?
     private var pmsetReconcileTask: Task<Void, Never>?
     private var orphanRecoveryTask: Task<Void, Never>?
     private var pendingPromptIfNeeded = false
@@ -69,6 +70,32 @@ final class ClamshellGuardService: ObservableObject {
     private var sysPowerNotifyPort: IONotificationPortRef?
     private var powerClientRegistered = false
     private var powerClientContext: UnsafeMutableRawPointer?
+
+    private init() {
+        driftMonitor = ClamshellSleepDriftMonitor(
+            dependencies: .init(
+                isLeaseActive: { [weak self] in
+                    self?.leaseArbiter.effectiveDisableSleep ?? false
+                },
+                isReconcileRunning: { [weak self] in
+                    self?.pmsetReconcileTask != nil
+                },
+                isAwaitingAuthorization: { [weak self] in
+                    self?.needsClosedDisplayAuthorization ?? false
+                },
+                readSystemSleepDisabled: {
+                    await PrivilegedHelperService.readSystemSleepDisabled()
+                },
+                ensureCrashGuardArmed: { [weak self] in
+                    _ = self?.crashGuard.arm()
+                },
+                healDetectedDrift: { [weak self] in
+                    guard let self else { return false }
+                    return await self.handleDetectedExternalDrift()
+                }
+            )
+        )
+    }
 
     func start() {
         guard !powerClientRegistered else { return }
@@ -160,8 +187,16 @@ final class ClamshellGuardService: ObservableObject {
     func setKeepAwakeClamshellLease(_ active: Bool, promptIfNeeded: Bool = false) {
         let changed = leaseArbiter.keepAwakeClamshellLease != active
         leaseArbiter.keepAwakeClamshellLease = active
-        guard changed || (active && promptIfNeeded && !isSystemSleepDisabled) else { return }
+        guard changed || (active && !isSystemSleepDisabled && (promptIfNeeded || !needsClosedDisplayAuthorization)) else {
+            return
+        }
         reconcileClamshellLeases(promptIfNeeded: promptIfNeeded)
+    }
+
+    /// Triggers a debounced, non-reentrant check against live `pmset -g` to heal external
+    /// `SleepDisabled` drift while a closed-display lease is active (never prompts for auth).
+    func verifySystemSleepDisabledIfNeeded() {
+        driftMonitor?.scheduleEventCheck()
     }
 
     /// Explicitly triggers one-time administrator authorization and activates Closed-Display Mode.
@@ -186,6 +221,7 @@ final class ClamshellGuardService: ObservableObject {
     /// Restores `pmset -a disablesleep 0` before sudoers removal so uninstalling authorization
     /// never strands the Mac with sleep disabled.
     func prepareForAuthorizationRemoval() async {
+        driftMonitor?.stop()
         pmsetReconcileTask?.cancel()
         pmsetReconcileTask = nil
         let wasManaged = UserDefaults.standard.bool(forKey: Self.managedSleepDisabledKey)
@@ -297,6 +333,7 @@ final class ClamshellGuardService: ObservableObject {
 
     /// Releases all power assertions and restores normal clamshell sleep synchronously.
     func releaseAll() {
+        driftMonitor?.stop()
         releaseSmartDummyAssertions()
         leaseArbiter.keepAwakeClamshellLease = false
         leaseArbiter.smartDummyClamshellLease = false
@@ -311,6 +348,7 @@ final class ClamshellGuardService: ObservableObject {
 
     /// Synchronous teardown called on app termination. Idempotent and bounded to <= 1.5s.
     func shutdown() {
+        driftMonitor?.stop()
         pmsetReconcileTask?.cancel()
         pmsetReconcileTask = nil
         orphanRecoveryTask?.cancel()
@@ -390,6 +428,9 @@ final class ClamshellGuardService: ObservableObject {
             lastClosedDisplayError = nil
         }
 
+        // Keep periodic external-drift verification active strictly while a lease is held.
+        driftMonitor?.syncTimer(leaseActive: target)
+
         // 2. Serialized async pmset + Pipe-EOF crash guard reconciliation.
         if promptIfNeeded {
             pendingPromptIfNeeded = true
@@ -401,6 +442,23 @@ final class ClamshellGuardService: ObservableObject {
         pmsetReconcileTask = Task { @MainActor [weak self] in
             await self?.runPmsetReconcileLoop()
         }
+    }
+
+    private func handleDetectedExternalDrift() async -> Bool {
+        guard leaseArbiter.effectiveDisableSleep, pmsetReconcileTask == nil else {
+            return false
+        }
+        Self.log.notice(
+            "Detected external drift (SleepDisabled=0 while lease active); re-applying pmset disablesleep 1"
+        )
+        isSystemSleepDisabled = false
+        setRootDomainClamshellSleepDisabled(true)
+        clamshellSleepDisabled = true
+        reconcileClamshellLeases(promptIfNeeded: false)
+        if let task = pmsetReconcileTask {
+            await task.value
+        }
+        return isSystemSleepDisabled
     }
 
     private func runPmsetReconcileLoop() async {
@@ -543,6 +601,7 @@ final class ClamshellGuardService: ObservableObject {
         case kIOMessageSystemHasPoweredOnCode:
             preArmForWakeIfNeeded()
             onSystemWake?()
+            verifySystemSleepDisabledIfNeeded()
         default:
             break
         }

@@ -117,4 +117,215 @@ final class ClamshellSleepArbitrationTests: XCTestCase {
             "Pipe EOF must immediately invoke the crash recovery command"
         )
     }
+
+    @MainActor
+    func testDriftMonitorHealsExternalDriftWhileLeaseActive() async {
+        var leaseActive = true
+        var cachedSleepDisabled = true
+        var liveSleepDisabled: Bool? = false
+        var appliedActions: [PrivilegedAction] = []
+        var crashGuardArmCount = 0
+
+        let monitor = ClamshellSleepDriftMonitor(
+            dependencies: .init(
+                isLeaseActive: { leaseActive },
+                isReconcileRunning: { false },
+                isAwaitingAuthorization: { false },
+                readSystemSleepDisabled: { liveSleepDisabled },
+                ensureCrashGuardArmed: { crashGuardArmCount += 1 },
+                healDetectedDrift: {
+                    cachedSleepDisabled = false
+                    appliedActions.append(.setSleepDisabled(true))
+                    liveSleepDisabled = true
+                    cachedSleepDisabled = true
+                    crashGuardArmCount += 1
+                    return true
+                }
+            )
+        )
+        defer { monitor.stop() }
+
+        monitor.syncTimer(leaseActive: leaseActive)
+        XCTAssertTrue(monitor.isTimerScheduled)
+
+        let outcome = await monitor.runCheckNow()
+        XCTAssertEqual(outcome, .healedDrift)
+        XCTAssertEqual(appliedActions, [.setSleepDisabled(true)])
+        XCTAssertTrue(cachedSleepDisabled)
+        XCTAssertEqual(liveSleepDisabled, true)
+        XCTAssertEqual(crashGuardArmCount, 1)
+
+        // Follow-up check now sees SleepDisabled == 1 and performs zero extra pmset writes.
+        let secondOutcome = await monitor.runCheckNow()
+        XCTAssertEqual(secondOutcome, .inSync)
+        XCTAssertEqual(appliedActions.count, 1)
+        XCTAssertEqual(crashGuardArmCount, 2)
+
+        leaseActive = false
+        monitor.syncTimer(leaseActive: leaseActive)
+        XCTAssertFalse(monitor.isTimerScheduled)
+    }
+
+    @MainActor
+    func testDriftMonitorSkipsRedundantWriteWhenSystemInSync() async {
+        var appliedActions: [PrivilegedAction] = []
+        var crashGuardArmCount = 0
+
+        let monitor = ClamshellSleepDriftMonitor(
+            dependencies: .init(
+                isLeaseActive: { true },
+                isReconcileRunning: { false },
+                isAwaitingAuthorization: { false },
+                readSystemSleepDisabled: { true },
+                ensureCrashGuardArmed: { crashGuardArmCount += 1 },
+                healDetectedDrift: {
+                    appliedActions.append(.setSleepDisabled(true))
+                    return true
+                }
+            )
+        )
+        defer { monitor.stop() }
+
+        let outcome = await monitor.runCheckNow()
+        XCTAssertEqual(outcome, .inSync)
+        XCTAssertTrue(appliedActions.isEmpty)
+        XCTAssertEqual(crashGuardArmCount, 1)
+    }
+
+    @MainActor
+    func testDriftMonitorSkipsAndStopsTimerWhenLeaseInactive() async {
+        var readCount = 0
+        var appliedActions: [PrivilegedAction] = []
+
+        let monitor = ClamshellSleepDriftMonitor(
+            dependencies: .init(
+                isLeaseActive: { false },
+                isReconcileRunning: { false },
+                isAwaitingAuthorization: { false },
+                readSystemSleepDisabled: {
+                    readCount += 1
+                    return false
+                },
+                ensureCrashGuardArmed: {},
+                healDetectedDrift: {
+                    appliedActions.append(.setSleepDisabled(true))
+                    return true
+                }
+            )
+        )
+        defer { monitor.stop() }
+
+        monitor.syncTimer(leaseActive: false)
+        XCTAssertFalse(monitor.isTimerScheduled)
+        XCTAssertFalse(monitor.scheduleEventCheck())
+
+        let outcome = await monitor.runCheckNow()
+        XCTAssertEqual(outcome, .skippedInactiveLease)
+        XCTAssertEqual(readCount, 0)
+        XCTAssertTrue(appliedActions.isEmpty)
+        XCTAssertFalse(monitor.isTimerScheduled)
+    }
+
+    @MainActor
+    func testDriftMonitorTimerLifecycleAndEventDebounce() async {
+        var leaseActive = true
+        var reconcileRunning = false
+        var awaitingAuth = false
+        var now: CFAbsoluteTime = 100.0
+        var readCount = 0
+
+        let monitor = ClamshellSleepDriftMonitor(
+            intervalSeconds: 0.05,
+            toleranceSeconds: 0.01,
+            debounceSeconds: 2.0,
+            nowProvider: { now },
+            dependencies: .init(
+                isLeaseActive: { leaseActive },
+                isReconcileRunning: { reconcileRunning },
+                isAwaitingAuthorization: { awaitingAuth },
+                readSystemSleepDisabled: {
+                    readCount += 1
+                    return true
+                },
+                ensureCrashGuardArmed: {},
+                healDetectedDrift: { true }
+            )
+        )
+        defer { monitor.stop() }
+
+        // Busy reconcile & awaiting-auth states must never invoke pmset probes or writes.
+        reconcileRunning = true
+        let busyOutcome = await monitor.runCheckNow()
+        XCTAssertEqual(busyOutcome, .skippedBusy)
+        XCTAssertEqual(readCount, 0)
+
+        reconcileRunning = false
+        awaitingAuth = true
+        let authOutcome = await monitor.runCheckNow()
+        XCTAssertEqual(authOutcome, .skippedAwaitingAuthorization)
+        XCTAssertEqual(readCount, 0)
+        awaitingAuth = false
+
+        // Rapid wake event checks within debounce window collapse to one probe.
+        XCTAssertTrue(monitor.scheduleEventCheck())
+        _ = await monitor.runCheckNow()
+        XCTAssertEqual(readCount, 1)
+        now = 101.0
+        XCTAssertFalse(monitor.scheduleEventCheck())
+        now = 102.5
+        XCTAssertTrue(monitor.scheduleEventCheck())
+        _ = await monitor.runCheckNow()
+        XCTAssertEqual(readCount, 2)
+
+        // Timer activates only while lease is held, and cleanly invalidates on release and stop().
+        monitor.syncTimer(leaseActive: true)
+        XCTAssertTrue(monitor.isTimerScheduled)
+        leaseActive = false
+        monitor.syncTimer(leaseActive: false)
+        XCTAssertFalse(monitor.isTimerScheduled)
+
+        leaseActive = true
+        monitor.syncTimer(leaseActive: true)
+        XCTAssertTrue(monitor.isTimerScheduled)
+        monitor.stop()
+        XCTAssertFalse(monitor.isTimerScheduled)
+        XCTAssertFalse(monitor.isCheckInFlight)
+    }
+
+    @MainActor
+    func testDriftMonitorPeriodicTimerAutomaticallyHealsDrift() async {
+        var liveSleepDisabled: Bool? = false
+        var healCount = 0
+
+        let monitor = ClamshellSleepDriftMonitor(
+            intervalSeconds: 0.04,
+            toleranceSeconds: 0.01,
+            dependencies: .init(
+                isLeaseActive: { true },
+                isReconcileRunning: { false },
+                isAwaitingAuthorization: { false },
+                readSystemSleepDisabled: { liveSleepDisabled },
+                ensureCrashGuardArmed: {},
+                healDetectedDrift: {
+                    healCount += 1
+                    liveSleepDisabled = true
+                    return true
+                }
+            )
+        )
+        defer { monitor.stop() }
+
+        monitor.syncTimer(leaseActive: true)
+        XCTAssertTrue(monitor.isTimerScheduled)
+
+        let deadline = Date().addingTimeInterval(1.5)
+        while healCount == 0 && Date() < deadline {
+            try? await Task.sleep(nanoseconds: 20_000_000)
+        }
+
+        XCTAssertEqual(healCount, 1)
+        XCTAssertEqual(liveSleepDisabled, true)
+        monitor.stop()
+        XCTAssertFalse(monitor.isTimerScheduled)
+    }
 }

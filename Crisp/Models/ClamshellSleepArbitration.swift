@@ -23,6 +23,166 @@ struct ClamshellLeaseArbiter: Equatable, Sendable {
     }
 }
 
+/// Outcome of a single external-drift verification pass against live `pmset -g`.
+enum ClamshellDriftCheckOutcome: Equatable, Sendable {
+    case skippedInactiveLease
+    case skippedBusy
+    case skippedAwaitingAuthorization
+    case unreadable
+    case inSync
+    case healedDrift
+    case healAttemptedFailed
+}
+
+/// Low-overhead periodic and wake-triggered external drift monitor for `pmset disablesleep`.
+///
+/// Schedules a timer ONLY while `effectiveDisableSleep` is true (60s interval, 10s tolerance by
+/// default) and invalidates it immediately upon lease release or `stop()`. All system probes and
+/// healing actions are injected so unit tests exercise drift recovery deterministically without sudo.
+@MainActor
+final class ClamshellSleepDriftMonitor {
+    static let defaultIntervalSeconds: TimeInterval = 60.0
+    static let defaultToleranceSeconds: TimeInterval = 10.0
+    static let defaultDebounceSeconds: TimeInterval = 2.0
+
+    struct Dependencies {
+        var isLeaseActive: () -> Bool
+        var isReconcileRunning: () -> Bool
+        var isAwaitingAuthorization: () -> Bool
+        var readSystemSleepDisabled: () async -> Bool?
+        var ensureCrashGuardArmed: () -> Void
+        var healDetectedDrift: () async -> Bool
+    }
+
+    private let intervalSeconds: TimeInterval
+    private let toleranceSeconds: TimeInterval
+    private let debounceSeconds: TimeInterval
+    private let nowProvider: () -> CFAbsoluteTime
+    private let dependencies: Dependencies
+
+    private var timer: Timer?
+    private var activeCheckTask: Task<ClamshellDriftCheckOutcome, Never>?
+    private var lastEventCheckTimestamp: CFAbsoluteTime = -.infinity
+
+    var isTimerScheduled: Bool { timer != nil }
+    var isCheckInFlight: Bool { activeCheckTask != nil }
+
+    init(
+        intervalSeconds: TimeInterval = ClamshellSleepDriftMonitor.defaultIntervalSeconds,
+        toleranceSeconds: TimeInterval = ClamshellSleepDriftMonitor.defaultToleranceSeconds,
+        debounceSeconds: TimeInterval = ClamshellSleepDriftMonitor.defaultDebounceSeconds,
+        nowProvider: @escaping () -> CFAbsoluteTime = { CFAbsoluteTimeGetCurrent() },
+        dependencies: Dependencies
+    ) {
+        self.intervalSeconds = intervalSeconds
+        self.toleranceSeconds = toleranceSeconds
+        self.debounceSeconds = debounceSeconds
+        self.nowProvider = nowProvider
+        self.dependencies = dependencies
+    }
+
+    /// Synchronizes timer lifecycle strictly with `effectiveDisableSleep`.
+    func syncTimer(leaseActive: Bool) {
+        if leaseActive {
+            startTimerIfNeeded()
+        } else {
+            stop()
+        }
+    }
+
+    /// Invalidates the periodic timer and cancels any in-flight verification pass.
+    func stop() {
+        timer?.invalidate()
+        timer = nil
+        activeCheckTask?.cancel()
+        activeCheckTask = nil
+    }
+
+    /// Schedules a debounced, non-reentrant drift verification pass for wake/power-wake callbacks.
+    @discardableResult
+    func scheduleEventCheck() -> Bool {
+        guard dependencies.isLeaseActive() else {
+            stop()
+            return false
+        }
+        guard activeCheckTask == nil else { return false }
+        let now = nowProvider()
+        guard (now - lastEventCheckTimestamp) >= debounceSeconds else { return false }
+        lastEventCheckTimestamp = now
+        activeCheckTask = Task { @MainActor [weak self] in
+            guard let self else { return .skippedInactiveLease }
+            return await self.performCheckCore()
+        }
+        return true
+    }
+
+    /// Runs a single non-reentrant drift verification pass and returns its outcome.
+    @discardableResult
+    func runCheckNow() async -> ClamshellDriftCheckOutcome {
+        if let existing = activeCheckTask {
+            return await existing.value
+        }
+        let task = Task<ClamshellDriftCheckOutcome, Never> { @MainActor [weak self] in
+            guard let self else { return .skippedInactiveLease }
+            return await self.performCheckCore()
+        }
+        activeCheckTask = task
+        return await task.value
+    }
+
+    private func startTimerIfNeeded() {
+        guard timer == nil else { return }
+        let newTimer = Timer(timeInterval: intervalSeconds, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                _ = await self.runCheckNow()
+            }
+        }
+        newTimer.tolerance = toleranceSeconds
+        RunLoop.main.add(newTimer, forMode: .common)
+        timer = newTimer
+    }
+
+    private func performCheckCore() async -> ClamshellDriftCheckOutcome {
+        defer { activeCheckTask = nil }
+
+        guard dependencies.isLeaseActive() else {
+            timer?.invalidate()
+            timer = nil
+            return .skippedInactiveLease
+        }
+        guard !dependencies.isReconcileRunning() else {
+            return .skippedBusy
+        }
+        guard !dependencies.isAwaitingAuthorization() else {
+            return .skippedAwaitingAuthorization
+        }
+
+        let liveDisabled = await dependencies.readSystemSleepDisabled()
+        guard !Task.isCancelled else { return .skippedInactiveLease }
+
+        guard dependencies.isLeaseActive() else {
+            timer?.invalidate()
+            timer = nil
+            return .skippedInactiveLease
+        }
+        guard !dependencies.isReconcileRunning() else {
+            return .skippedBusy
+        }
+
+        switch liveDisabled {
+        case .some(true):
+            dependencies.ensureCrashGuardArmed()
+            return .inSync
+        case .some(false):
+            let healed = await dependencies.healDetectedDrift()
+            return healed ? .healedDrift : .healAttemptedFailed
+        case .none:
+            return .unreadable
+        }
+    }
+}
+
 /// Zero-CPU, zero-polling, PID-reuse-proof Pipe-EOF crash guard child process.
 ///
 /// While armed, the parent holds the write end of an anonymous pipe open and the child blocks
