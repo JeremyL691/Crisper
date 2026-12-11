@@ -110,29 +110,32 @@ final class PrivilegedHelperService: ObservableObject {
 
     /// Executes an allowlisted privileged action via `/usr/bin/sudo -n` off the main thread.
     /// If not yet authorized and `promptIfNeeded` is true, installs authorization once and executes.
+    /// Pass `recordError: false` for silent background reconciliation so `lastError` is untouched.
     func execute(
         _ action: PrivilegedAction,
-        promptIfNeeded: Bool = true
+        promptIfNeeded: Bool = true,
+        recordError: Bool = true
     ) async -> Result<Void, PrivilegedHelperError> {
         guard PrivilegedHelperCommand.isAllowedAction(action.executablePath, arguments: action.arguments) else {
-            lastError = PrivilegedHelperError.disallowedCommand.localizedDescription
+            recordFailure(.disallowedCommand, shouldRecord: recordError)
             return .failure(.disallowedCommand)
         }
 
-        beginBusy()
-        lastError = nil
-        defer { endBusy() }
+        let trackBusy = promptIfNeeded || recordError
+        if trackBusy { beginBusy() }
+        if recordError { lastError = nil }
+        defer { if trackBusy { endBusy() } }
 
         refreshStatus()
         var installedThisCall = false
 
         if !isAuthorized {
             guard promptIfNeeded else {
-                lastError = PrivilegedHelperError.notAuthorized.localizedDescription
+                recordFailure(.notAuthorized, shouldRecord: recordError)
                 return .failure(.notAuthorized)
             }
             if case let .failure(authError) = await performInstall() {
-                lastError = authError == .authorizationCancelled ? nil : authError.localizedDescription
+                recordFailure(authError, shouldRecord: recordError, ignoreCancellation: true)
                 return .failure(authError)
             }
             installedThisCall = true
@@ -148,21 +151,118 @@ final class PrivilegedHelperService: ObservableObject {
            promptIfNeeded,
            !installedThisCall,
            Self.indicatesMissingPasswordlessGrant(error) {
-            if case let .failure(authError) = await performInstall() {
-                lastError = authError == .authorizationCancelled ? nil : authError.localizedDescription
-                return .failure(authError)
-            }
-            let retryResult = await Self.runSudoNonInteractive(arguments: action.sudoArguments)
-            if case let .failure(retryError) = retryResult {
-                lastError = retryError.localizedDescription
-            }
-            return retryResult
+            return await reinstallAndRetry(action: action, recordError: recordError)
         }
 
         if case let .failure(error) = firstResult {
-            lastError = error.localizedDescription
+            recordFailure(error, shouldRecord: recordError)
         }
         return firstResult
+    }
+
+    private func reinstallAndRetry(
+        action: PrivilegedAction,
+        recordError: Bool
+    ) async -> Result<Void, PrivilegedHelperError> {
+        if case let .failure(authError) = await performInstall() {
+            recordFailure(authError, shouldRecord: recordError, ignoreCancellation: true)
+            return .failure(authError)
+        }
+        let retryResult = await Self.runSudoNonInteractive(arguments: action.sudoArguments)
+        if case let .failure(retryError) = retryResult {
+            recordFailure(retryError, shouldRecord: recordError)
+        }
+        return retryResult
+    }
+
+    private func recordFailure(
+        _ error: PrivilegedHelperError,
+        shouldRecord: Bool,
+        ignoreCancellation: Bool = false
+    ) {
+        guard shouldRecord else { return }
+        if ignoreCancellation && error == .authorizationCancelled {
+            lastError = nil
+        } else {
+            lastError = error.localizedDescription
+        }
+    }
+
+    /// Synchronous, bounded-timeout execution reserved for app termination teardown so
+    /// `applicationWillTerminate` can reliably restore `pmset -a disablesleep 0` without hanging.
+    nonisolated static func executeSyncWithTimeout(
+        _ action: PrivilegedAction,
+        timeout: TimeInterval = 1.5
+    ) -> Bool {
+        guard PrivilegedHelperCommand.isAllowedAction(action.executablePath, arguments: action.arguments) else {
+            return false
+        }
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/sudo")
+        process.arguments = action.sudoArguments
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        process.environment = ["PATH": "/usr/bin:/bin:/usr/sbin:/sbin"]
+
+        do {
+            try process.run()
+        } catch {
+            Self.log.error("sync sudo -n launch failed: \(error.localizedDescription, privacy: .public)")
+            return false
+        }
+
+        let deadline = Date().addingTimeInterval(max(0.1, timeout))
+        while process.isRunning && Date() < deadline {
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+        if process.isRunning {
+            process.terminate()
+            let termDeadline = Date().addingTimeInterval(0.2)
+            while process.isRunning && Date() < termDeadline {
+                Thread.sleep(forTimeInterval: 0.01)
+            }
+            if process.isRunning {
+                kill(process.processIdentifier, SIGKILL)
+            }
+            process.waitUntilExit()
+            Self.log.error("sync sudo -n timed out after \(timeout, privacy: .public)s")
+            return false
+        }
+        process.waitUntilExit()
+        return process.terminationStatus == 0
+    }
+
+    /// Reads the live macOS `SleepDisabled` value from `/usr/bin/pmset -g` off `@MainActor`.
+    nonisolated static func readSystemSleepDisabled() async -> Bool? {
+        await Task.detached(priority: .utility) {
+            let process = Process()
+            let stdoutPipe = Pipe()
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/pmset")
+            process.arguments = ["-g"]
+            process.standardInput = FileHandle.nullDevice
+            process.standardOutput = stdoutPipe
+            process.standardError = FileHandle.nullDevice
+            process.environment = ["PATH": "/usr/bin:/bin:/usr/sbin:/sbin"]
+
+            do {
+                try process.run()
+            } catch {
+                return nil
+            }
+            let data = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
+            process.waitUntilExit()
+            guard process.terminationStatus == 0,
+                  let text = String(data: data, encoding: .utf8) else {
+                return nil
+            }
+            return PrivilegedHelperCommand.parseSleepDisabledFromPmsetOutput(text)
+        }.value
+    }
+
+    nonisolated static func isMissingAuthorizationError(_ error: PrivilegedHelperError) -> Bool {
+        if error == .notAuthorized { return true }
+        return indicatesMissingPasswordlessGrant(error)
     }
 
     // MARK: - Private Helpers
@@ -172,6 +272,7 @@ final class PrivilegedHelperService: ObservableObject {
         let result = await performInstall()
         switch result {
         case .success:
+            ClamshellGuardService.shared.handleAuthorizationUpdated()
             return true
         case let .failure(error):
             lastError = error == .authorizationCancelled ? nil : error.localizedDescription
@@ -181,10 +282,13 @@ final class PrivilegedHelperService: ObservableObject {
 
     private func finishUninstallAuthorization() async -> Bool {
         defer { endBusy() }
+        // Restore pmset disablesleep 0 BEFORE removing sudoers so we never strand sleep disabled.
+        await ClamshellGuardService.shared.prepareForAuthorizationRemoval()
         let result = await runAppleScript(PrivilegedHelperCommand.uninstallShellScript())
         refreshStatus()
         switch result {
         case .success:
+            ClamshellGuardService.shared.handleAuthorizationUpdated()
             return !isAuthorized
         case let .failure(error):
             lastError = error == .authorizationCancelled ? nil : error.localizedDescription
@@ -270,7 +374,7 @@ final class PrivilegedHelperService: ObservableObject {
         }.value
     }
 
-    private nonisolated static func indicatesMissingPasswordlessGrant(_ error: PrivilegedHelperError) -> Bool {
+    nonisolated static func indicatesMissingPasswordlessGrant(_ error: PrivilegedHelperError) -> Bool {
         guard case let .executionFailed(_, message) = error else { return false }
         return message.localizedCaseInsensitiveContains("password is required")
             || message.localizedCaseInsensitiveContains("not allowed to execute")

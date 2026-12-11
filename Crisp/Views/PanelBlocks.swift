@@ -155,55 +155,83 @@ struct KeepAwakeRow: View {
     @State private var isHovered = false
 
     var body: some View {
-        HStack(spacing: 8) {
-            MenuItemIcon(systemName: "cup.and.saucer.fill", color: .orange, active: keepAwake.isActive)
-                .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 1) {
-                Text("Keep Awake")
-                    .font(.body)
-                    .lineLimit(1)
-                subtitle
-                    .font(.caption2)
-                    .foregroundColor(.secondary)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-            }
-            Spacer()
-            Image(systemName: "chevron.right")
-                .font(.system(size: 12, weight: .regular))
-                .foregroundColor(.secondary)
-                .rotationEffect(.degrees(state.showKeepAwakeModes ? 90 : 0))
-                .accessibilityHidden(true)
-            Toggle("Keep Awake", isOn: Binding(
-                get: { keepAwake.isEnabled },
-                set: { on in
-                    withAnimation(.panelResize) {
-                        keepAwake.setEnabled(on)
-                        if !on { state.showKeepAwakeModes = false }
-                    }
+        VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 8) {
+                MenuItemIcon(systemName: "cup.and.saucer.fill", color: .orange, active: keepAwake.isActive)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("Keep Awake")
+                        .font(.body)
+                        .lineLimit(1)
+                    subtitle
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
                 }
-            ))
-            .toggleStyle(.switch)
-            .labelsHidden()
-            .controlSize(.small)
+                Spacer()
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 12, weight: .regular))
+                    .foregroundColor(.secondary)
+                    .rotationEffect(.degrees(state.showKeepAwakeModes ? 90 : 0))
+                    .accessibilityHidden(true)
+                Toggle("Keep Awake", isOn: Binding(
+                    get: { keepAwake.isEnabled },
+                    set: { on in
+                        withAnimation(.panelResize) {
+                            keepAwake.setEnabled(on)
+                            if !on { state.showKeepAwakeModes = false }
+                        }
+                    }
+                ))
+                .toggleStyle(.switch)
+                .labelsHidden()
+                .controlSize(.small)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 3)
+            .menuRowHover(isHovered)
+            .contentShape(Rectangle())
+            .onTapGesture {
+                guard PanelOpenGuard.allowsActivation else { return }
+                withAnimation(.panelResize) { state.showKeepAwakeModes.toggle() }
+            }
+            .onHover { isHovered = $0 }
+
+            if keepAwake.phase == .active && keepAwake.needsClosedDisplayAuthorization {
+                HStack(spacing: 6) {
+                    Text("Authorize once for lid-closed wake")
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    Spacer(minLength: 4)
+                    Button("Authorize…") {
+                        guard PanelOpenGuard.allowsActivation else { return }
+                        keepAwake.authorizeClosedDisplayMode()
+                    }
+                    .controlSize(.mini)
+                }
+                .padding(.leading, 40)
+                .padding(.trailing, 12)
+                .padding(.bottom, 3)
+            }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 3)
-        .menuRowHover(isHovered)
-        .contentShape(Rectangle())
-        .onTapGesture {
-            guard PanelOpenGuard.allowsActivation else { return }
-            withAnimation(.panelResize) { state.showKeepAwakeModes.toggle() }
-        }
-        .onHover { isHovered = $0 }
     }
 
     private var subtitle: Text {
         switch (keepAwake.phase, keepAwake.mode) {
         case (.active, .alwaysAwake):
-            return Text("Always Awake")
+            if keepAwake.isClosedDisplayBatteryCutoffActive {
+                return Text("Always Awake · Lid sleep restored (≤20% battery)")
+            }
+            return keepAwake.isClosedDisplayActive
+                ? Text("Always Awake · Closed-Display")
+                : Text("Always Awake")
         case (.active, .onACPower):
-            return Text("Active · On AC Power")
+            return keepAwake.isClosedDisplayActive
+                ? Text("Active · On AC Power · Closed-Display")
+                : Text("Active · On AC Power")
         case (.suspendedOnBattery, _):
             return Text("Paused on battery · Resumes on AC")
         case (.disabled, .onACPower):
@@ -223,14 +251,14 @@ struct KeepAwakeModesBlock: View {
         VStack(alignment: .leading, spacing: 0) {
             KeepAwakeModeRow(
                 title: "Always Awake",
-                description: "Stay awake on AC and battery",
+                description: "Stay awake on AC & battery · Closed-display above 20%",
                 isSelected: keepAwake.mode == .alwaysAwake
             ) {
                 select(.alwaysAwake)
             }
             KeepAwakeModeRow(
                 title: "On AC Power",
-                description: "Pause on battery · Resume immediately on AC",
+                description: "Stay awake & lid-closed on AC · Pauses on battery",
                 isSelected: keepAwake.mode == .onACPower
             ) {
                 select(.onACPower)

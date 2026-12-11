@@ -164,6 +164,7 @@ struct AdvancedMenuBarTab: View {
     @ObservedObject private var settings = SettingsService.shared
     @ObservedObject private var monitor = SystemMonitorService.shared
     @ObservedObject private var helper = PrivilegedHelperService.shared
+    @ObservedObject private var keepAwake = KeepAwakeService.shared
 
     private var previewTemperatureText: String {
         TemperatureFormatter.format(
@@ -388,14 +389,22 @@ struct AdvancedMenuBarTab: View {
     private var privilegedUtilitiesSection: some View {
         Section("Privileged Utilities") {
             CenteredRow(
-                title: "Power Saving Mode & RAM Free Up",
+                title: "Closed-Display, Power Saving & RAM Free Up",
                 detail: privilegedStatusText
             ) {
                 if helper.isAuthorized {
-                    Button("Remove Authorization", role: .destructive) {
-                        _ = helper.uninstallAuthorization()
+                    HStack(spacing: 8) {
+                        if keepAwake.needsClosedDisplayAuthorization {
+                            Button("Update Authorization…") {
+                                _ = helper.installAuthorization()
+                            }
+                            .disabled(helper.isBusy)
+                        }
+                        Button("Remove Authorization", role: .destructive) {
+                            _ = helper.uninstallAuthorization()
+                        }
+                        .disabled(helper.isBusy)
                     }
-                    .disabled(helper.isBusy)
                 } else {
                     Button("Authorize Once…") {
                         _ = helper.installAuthorization()
@@ -413,10 +422,13 @@ struct AdvancedMenuBarTab: View {
     }
 
     private var privilegedStatusText: Text {
-        if helper.isAuthorized {
-            return Text("Authorized — Power Saving Mode and Free Up run without repeated password prompts.")
+        if helper.isAuthorized && keepAwake.needsClosedDisplayAuthorization {
+            return Text("Authorization needs updating to include Closed-Display Mode (pmset disablesleep).")
         }
-        return Text("Not authorized — authorize once to toggle Power Saving Mode and purge memory without prompts.")
+        if helper.isAuthorized {
+            return Text("Authorized — Closed-Display Mode, Power Saving Mode, and Free Up run without password prompts.")
+        }
+        return Text("Not authorized — authorize once for Closed-Display Mode, Power Saving Mode, and RAM Free Up.")
     }
 }
 

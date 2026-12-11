@@ -21,6 +21,20 @@ enum KeepAwakePhase: String, Codable, Equatable, Sendable {
 struct KeepAwakeDecision: Equatable, Sendable {
     let phase: KeepAwakePhase
     let shouldHoldAssertion: Bool
+    let shouldDisableSystemSleep: Bool
+    let isClosedDisplayBatteryCutoffActive: Bool
+
+    init(
+        phase: KeepAwakePhase,
+        shouldHoldAssertion: Bool,
+        shouldDisableSystemSleep: Bool = false,
+        isClosedDisplayBatteryCutoffActive: Bool = false
+    ) {
+        self.phase = phase
+        self.shouldHoldAssertion = shouldHoldAssertion
+        self.shouldDisableSystemSleep = shouldDisableSystemSleep
+        self.isClosedDisplayBatteryCutoffActive = isClosedDisplayBatteryCutoffActive
+    }
 }
 
 /// What made Keep Awake re-evaluate. Power-source notifications also fire for every
@@ -32,22 +46,50 @@ enum KeepAwakeEvaluationTrigger: Equatable, Sendable {
 }
 
 enum KeepAwakePolicy {
+    /// Hard battery floor for closed-display system sleep disable (`pmset disablesleep 1`)
+    /// in Always Awake mode while unplugged, preventing deep discharge or bag overheating.
+    static let batteryClosedDisplayCutoffPercent = 20
+
     static func evaluate(
         config: KeepAwakeConfig,
         isOnACPower: Bool,
+        batteryPercent: Int? = nil,
         isDisabledByPolicy: Bool = false
     ) -> KeepAwakeDecision {
         guard !isDisabledByPolicy, config.isEnabled else {
-            return KeepAwakeDecision(phase: .disabled, shouldHoldAssertion: false)
+            return KeepAwakeDecision(
+                phase: .disabled,
+                shouldHoldAssertion: false,
+                shouldDisableSystemSleep: false,
+                isClosedDisplayBatteryCutoffActive: false
+            )
         }
 
         switch config.mode {
         case .alwaysAwake:
-            return KeepAwakeDecision(phase: .active, shouldHoldAssertion: true)
+            let lowBatteryCutoff = !isOnACPower
+                && (batteryPercent.map { $0 <= batteryClosedDisplayCutoffPercent } ?? false)
+            return KeepAwakeDecision(
+                phase: .active,
+                shouldHoldAssertion: true,
+                shouldDisableSystemSleep: !lowBatteryCutoff,
+                isClosedDisplayBatteryCutoffActive: lowBatteryCutoff
+            )
         case .onACPower:
-            return isOnACPower
-                ? KeepAwakeDecision(phase: .active, shouldHoldAssertion: true)
-                : KeepAwakeDecision(phase: .suspendedOnBattery, shouldHoldAssertion: false)
+            if isOnACPower {
+                return KeepAwakeDecision(
+                    phase: .active,
+                    shouldHoldAssertion: true,
+                    shouldDisableSystemSleep: true,
+                    isClosedDisplayBatteryCutoffActive: false
+                )
+            }
+            return KeepAwakeDecision(
+                phase: .suspendedOnBattery,
+                shouldHoldAssertion: false,
+                shouldDisableSystemSleep: false,
+                isClosedDisplayBatteryCutoffActive: false
+            )
         }
     }
 

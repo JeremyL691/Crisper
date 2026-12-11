@@ -3,7 +3,11 @@ import XCTest
 /// Declaring user activity powers the display on, so it must follow a real restore, never
 /// the power-source notifications IOKit also posts for battery percentage changes or DarkWakes.
 final class KeepAwakeUserActivityTests: XCTestCase {
-    private let active = KeepAwakeDecision(phase: .active, shouldHoldAssertion: true)
+    private let active = KeepAwakeDecision(
+        phase: .active,
+        shouldHoldAssertion: true,
+        shouldDisableSystemSleep: true
+    )
 
     private func declares(
         from previous: KeepAwakePhase,

@@ -225,10 +225,13 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         _ = UpdateService.shared
 
         // Recover from any prior crash/SIGKILL that left kernel clamshell sleep disabled,
-        // then start Keep Awake and the Smart Dummy power/topology monitor.
+        // then start Keep Awake and the Smart Dummy power/topology monitor, and clean up
+        // any orphaned pmset disablesleep 1 left behind if no lease is active.
+        ClamshellGuardService.shared.start()
         ClamshellGuardService.shared.resetStaleDisableIfNeeded()
         KeepAwakeService.shared.startMonitoring()
         VirtualDisplayService.shared.startMonitoring()
+        ClamshellGuardService.shared.recoverOrphanedSleepDisabledIfNeeded()
     }
 
     private func installTerminationSignalHandlers() {
@@ -291,6 +294,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         // preventing a persistent zero-display blackout after quit.
         PhysicalDisplayToggleService.shared.restoreAtLeastOnePhysicalDisplaySync()
         VirtualDisplayService.shared.shutdown()
+        ClamshellGuardService.shared.shutdown()
     }
 
     // MARK: - Startup behavior

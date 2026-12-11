@@ -40,33 +40,92 @@ final class KeepAwakePolicyTests: XCTestCase {
 
     func testAlwaysAwakeHoldsAssertionOnACAndBattery() {
         let config = KeepAwakeConfig(isEnabled: true, mode: .alwaysAwake)
-        let expected = KeepAwakeDecision(phase: .active, shouldHoldAssertion: true)
+        let expected = KeepAwakeDecision(
+            phase: .active,
+            shouldHoldAssertion: true,
+            shouldDisableSystemSleep: true,
+            isClosedDisplayBatteryCutoffActive: false
+        )
         XCTAssertEqual(KeepAwakePolicy.evaluate(config: config, isOnACPower: true), expected)
         XCTAssertEqual(KeepAwakePolicy.evaluate(config: config, isOnACPower: false), expected)
+        XCTAssertEqual(KeepAwakePolicy.evaluate(config: config, isOnACPower: false, batteryPercent: 21), expected)
+        XCTAssertEqual(KeepAwakePolicy.evaluate(config: config, isOnACPower: false, batteryPercent: 85), expected)
+    }
+
+    func testAlwaysAwakeBatteryCutoffRestoresSleepAtOrBelowTwentyPercent() {
+        let config = KeepAwakeConfig(isEnabled: true, mode: .alwaysAwake)
+        let cutoffExpected = KeepAwakeDecision(
+            phase: .active,
+            shouldHoldAssertion: true,
+            shouldDisableSystemSleep: false,
+            isClosedDisplayBatteryCutoffActive: true
+        )
+        for level in [20, 19, 10, 1, 0] {
+            XCTAssertEqual(
+                KeepAwakePolicy.evaluate(config: config, isOnACPower: false, batteryPercent: level),
+                cutoffExpected,
+                "Expected closed-display battery cutoff at \(level)%"
+            )
+        }
+
+        // On AC power, even a low battery allows closed-display operation because the Mac is charging.
+        let chargingExpected = KeepAwakeDecision(
+            phase: .active,
+            shouldHoldAssertion: true,
+            shouldDisableSystemSleep: true,
+            isClosedDisplayBatteryCutoffActive: false
+        )
+        XCTAssertEqual(
+            KeepAwakePolicy.evaluate(config: config, isOnACPower: true, batteryPercent: 10),
+            chargingExpected
+        )
     }
 
     func testOnACPowerSuspendsOnBatteryAndRestoresImmediatelyOnAC() {
         let config = KeepAwakeConfig(isEnabled: true, mode: .onACPower)
-        let onAC = KeepAwakePolicy.evaluate(config: config, isOnACPower: true)
-        XCTAssertEqual(onAC, KeepAwakeDecision(phase: .active, shouldHoldAssertion: true))
+        let activeExpected = KeepAwakeDecision(
+            phase: .active,
+            shouldHoldAssertion: true,
+            shouldDisableSystemSleep: true,
+            isClosedDisplayBatteryCutoffActive: false
+        )
+        let suspendedExpected = KeepAwakeDecision(
+            phase: .suspendedOnBattery,
+            shouldHoldAssertion: false,
+            shouldDisableSystemSleep: false,
+            isClosedDisplayBatteryCutoffActive: false
+        )
 
-        let onBattery = KeepAwakePolicy.evaluate(config: config, isOnACPower: false)
-        XCTAssertEqual(onBattery, KeepAwakeDecision(phase: .suspendedOnBattery, shouldHoldAssertion: false))
+        let onAC = KeepAwakePolicy.evaluate(config: config, isOnACPower: true, batteryPercent: 80)
+        XCTAssertEqual(onAC, activeExpected)
 
-        let restored = KeepAwakePolicy.evaluate(config: config, isOnACPower: true)
-        XCTAssertEqual(restored, KeepAwakeDecision(phase: .active, shouldHoldAssertion: true))
+        let onBattery = KeepAwakePolicy.evaluate(config: config, isOnACPower: false, batteryPercent: 80)
+        XCTAssertEqual(onBattery, suspendedExpected)
+
+        let restored = KeepAwakePolicy.evaluate(config: config, isOnACPower: true, batteryPercent: 79)
+        XCTAssertEqual(restored, activeExpected)
     }
 
     func testModeSwitchOnBatteryTogglesSuspendedAndActive() {
         let onACPower = KeepAwakeConfig(isEnabled: true, mode: .onACPower)
         let alwaysAwake = KeepAwakeConfig(isEnabled: true, mode: .alwaysAwake)
         XCTAssertEqual(
-            KeepAwakePolicy.evaluate(config: onACPower, isOnACPower: false),
-            KeepAwakeDecision(phase: .suspendedOnBattery, shouldHoldAssertion: false)
+            KeepAwakePolicy.evaluate(config: onACPower, isOnACPower: false, batteryPercent: 60),
+            KeepAwakeDecision(
+                phase: .suspendedOnBattery,
+                shouldHoldAssertion: false,
+                shouldDisableSystemSleep: false,
+                isClosedDisplayBatteryCutoffActive: false
+            )
         )
         XCTAssertEqual(
-            KeepAwakePolicy.evaluate(config: alwaysAwake, isOnACPower: false),
-            KeepAwakeDecision(phase: .active, shouldHoldAssertion: true)
+            KeepAwakePolicy.evaluate(config: alwaysAwake, isOnACPower: false, batteryPercent: 60),
+            KeepAwakeDecision(
+                phase: .active,
+                shouldHoldAssertion: true,
+                shouldDisableSystemSleep: true,
+                isClosedDisplayBatteryCutoffActive: false
+            )
         )
     }
 

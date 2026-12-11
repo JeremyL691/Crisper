@@ -442,7 +442,7 @@ final class VirtualDisplayService: ObservableObject, @unchecked Sendable {
 
     func destroyAll() {
         destroyActiveVirtualDisplay(reason: "DestroyAll")
-        clamshellGuard.releaseAll()
+        clamshellGuard.releaseSmartDummy()
     }
 
     // MARK: - Policy Evaluation Loop (must be called under withTransitionLock)
@@ -491,14 +491,14 @@ final class VirtualDisplayService: ObservableObject, @unchecked Sendable {
 
         switch decision.phase {
         case .disabled:
-            // Destroy virtual display BEFORE releasing assertions on disable.
+            // Destroy virtual display BEFORE releasing Smart Dummy's lease (preserving Keep Awake).
             destroyActiveVirtualDisplay(reason: "Disabled (\(reason))")
-            clamshellGuard.releaseAll()
+            clamshellGuard.releaseSmartDummy()
             clearErrorIfNeeded()
 
         case .suspendedOnBattery:
-            // Release guard BEFORE/WITH destroy on AC->Battery suspend so Mac sleeps cleanly.
-            clamshellGuard.releaseAll()
+            // Release Smart Dummy's lease BEFORE/WITH destroy on AC->Battery suspend.
+            clamshellGuard.releaseSmartDummy()
             destroyActiveVirtualDisplay(reason: "SuspendedOnBattery (\(reason))")
             clearErrorIfNeeded()
 

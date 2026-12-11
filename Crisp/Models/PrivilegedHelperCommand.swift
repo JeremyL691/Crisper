@@ -3,11 +3,12 @@ import Foundation
 /// Whitelisted privileged actions executed via passwordless sudo once authorized.
 enum PrivilegedAction: Equatable, Sendable {
     case setLowPowerMode(enabled: Bool, batteryOnly: Bool)
+    case setSleepDisabled(Bool)
     case purgeMemory
 
     var executablePath: String {
         switch self {
-        case .setLowPowerMode:
+        case .setLowPowerMode, .setSleepDisabled:
             return "/usr/bin/pmset"
         case .purgeMemory:
             return "/usr/sbin/purge"
@@ -18,6 +19,8 @@ enum PrivilegedAction: Equatable, Sendable {
         switch self {
         case let .setLowPowerMode(enabled, batteryOnly):
             return [batteryOnly ? "-b" : "-a", "lowpowermode", enabled ? "1" : "0"]
+        case let .setSleepDisabled(disabled):
+            return ["-a", "disablesleep", disabled ? "1" : "0"]
         case .purgeMemory:
             return []
         }
@@ -29,10 +32,19 @@ enum PrivilegedAction: Equatable, Sendable {
 }
 
 /// Builds and validates the narrow per-UID sudoers drop-in used for one-time privileged helper
-/// authorization. Only five exact root commands are ever permitted; all dynamic values are fixed
+/// authorization. Only seven exact root commands are ever permitted; all dynamic values are fixed
 /// constants or the numeric POSIX user ID.
 enum PrivilegedHelperCommand {
     static let markerComment = "# Managed by Crisper"
+
+    /// Minimal POSIX Pipe-EOF crash guard script:
+    /// - Blocks at 0% CPU on stdin `read` while the parent holds the pipe write end open.
+    /// - On normal teardown, the parent sends SIGTERM (`trap 'exit 0'`) before closing the pipe.
+    /// - On parent crash / SIGKILL, the kernel closes the write end immediately, EOF wakes `read`,
+    ///   and the child resets `pmset -a disablesleep 0` within milliseconds.
+    static let crashGuardShellScript =
+        "trap 'exit 0' TERM INT; while IFS= read -r line || [ -n \"$line\" ]; do :; done; "
+        + "exec /usr/bin/sudo -n /usr/bin/pmset -a disablesleep 0"
 
     private static let sudoersDirectory = "/etc/sudoers.d"
     private static let sudoersFilePrefix = "crisper-power-"
@@ -50,12 +62,27 @@ enum PrivilegedHelperCommand {
         ("/usr/bin/pmset", ["-a", "lowpowermode", "1"]),
         ("/usr/bin/pmset", ["-b", "lowpowermode", "0"]),
         ("/usr/bin/pmset", ["-b", "lowpowermode", "1"]),
+        ("/usr/bin/pmset", ["-a", "disablesleep", "0"]),
+        ("/usr/bin/pmset", ["-a", "disablesleep", "1"]),
         ("/usr/sbin/purge", [])
     ]
 
     /// Strict exact-match allowlist guard checked before every `sudo -n` invocation.
     static func isAllowedAction(_ executable: String, arguments: [String]) -> Bool {
         allowedCommands.contains { $0.executable == executable && $0.arguments == arguments }
+    }
+
+    /// Parses `SleepDisabled` (0 or 1) from `pmset -g` output.
+    static func parseSleepDisabledFromPmsetOutput(_ output: String) -> Bool? {
+        for rawLine in output.split(whereSeparator: \.isNewline) {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+            guard trimmed.hasPrefix("SleepDisabled") else { continue }
+            let parts = trimmed.split(whereSeparator: \.isWhitespace)
+            guard parts.count >= 2, parts[0] == "SleepDisabled" else { continue }
+            if parts[1] == "1" { return true }
+            if parts[1] == "0" { return false }
+        }
+        return nil
     }
 
     /// Generates the exact `/etc/sudoers.d/crisper-power-<uid>` file contents scoped solely to `#<uid>`.
@@ -68,6 +95,8 @@ enum PrivilegedHelperCommand {
             "\(principal) ALL=(root) NOPASSWD: /usr/bin/pmset -a lowpowermode 1",
             "\(principal) ALL=(root) NOPASSWD: /usr/bin/pmset -b lowpowermode 0",
             "\(principal) ALL=(root) NOPASSWD: /usr/bin/pmset -b lowpowermode 1",
+            "\(principal) ALL=(root) NOPASSWD: /usr/bin/pmset -a disablesleep 0",
+            "\(principal) ALL=(root) NOPASSWD: /usr/bin/pmset -a disablesleep 1",
             "\(principal) ALL=(root) NOPASSWD: /usr/sbin/purge \"\""
         ]
         return rules.joined(separator: "\n") + "\n"

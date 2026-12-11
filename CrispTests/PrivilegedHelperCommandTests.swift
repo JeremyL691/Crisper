@@ -16,18 +16,30 @@ final class PrivilegedHelperCommandTests: XCTestCase {
         let batteryOff = PrivilegedAction.setLowPowerMode(enabled: false, batteryOnly: true)
         XCTAssertEqual(batteryOff.arguments, ["-b", "lowpowermode", "0"])
 
+        let sleepDisableOn = PrivilegedAction.setSleepDisabled(true)
+        XCTAssertEqual(sleepDisableOn.executablePath, "/usr/bin/pmset")
+        XCTAssertEqual(sleepDisableOn.arguments, ["-a", "disablesleep", "1"])
+        XCTAssertEqual(sleepDisableOn.sudoArguments, ["-n", "/usr/bin/pmset", "-a", "disablesleep", "1"])
+
+        let sleepDisableOff = PrivilegedAction.setSleepDisabled(false)
+        XCTAssertEqual(sleepDisableOff.executablePath, "/usr/bin/pmset")
+        XCTAssertEqual(sleepDisableOff.arguments, ["-a", "disablesleep", "0"])
+        XCTAssertEqual(sleepDisableOff.sudoArguments, ["-n", "/usr/bin/pmset", "-a", "disablesleep", "0"])
+
         let purge = PrivilegedAction.purgeMemory
         XCTAssertEqual(purge.executablePath, "/usr/sbin/purge")
         XCTAssertEqual(purge.arguments, [])
         XCTAssertEqual(purge.sudoArguments, ["-n", "/usr/sbin/purge"])
     }
 
-    func testAllowlistAllowsOnlyFiveExactCommands() {
+    func testAllowlistAllowsOnlySevenExactCommands() {
         let allowed: [(String, [String])] = [
             ("/usr/bin/pmset", ["-a", "lowpowermode", "0"]),
             ("/usr/bin/pmset", ["-a", "lowpowermode", "1"]),
             ("/usr/bin/pmset", ["-b", "lowpowermode", "0"]),
             ("/usr/bin/pmset", ["-b", "lowpowermode", "1"]),
+            ("/usr/bin/pmset", ["-a", "disablesleep", "0"]),
+            ("/usr/bin/pmset", ["-a", "disablesleep", "1"]),
             ("/usr/sbin/purge", [])
         ]
         for (executable, arguments) in allowed {
@@ -41,10 +53,16 @@ final class PrivilegedHelperCommandTests: XCTestCase {
             ("/usr/bin/pmset", ["-a", "lowpowermode", "2"]),
             ("/usr/bin/pmset", ["-c", "lowpowermode", "1"]),
             ("/usr/bin/pmset", ["-a", "lowpowermode", "1", "sleep", "0"]),
+            ("/usr/bin/pmset", ["-a", "disablesleep", "2"]),
+            ("/usr/bin/pmset", ["-b", "disablesleep", "1"]),
+            ("/usr/bin/pmset", ["-c", "disablesleep", "1"]),
+            ("/usr/bin/pmset", ["-a", "disablesleep", "1", "sleep", "0"]),
             ("/usr/bin/pmset", ["-a", "displaysleep", "0"]),
+            ("/usr/bin/pmset", ["-a", "sleep", "0"]),
             ("/usr/sbin/purge", ["-v"]),
             ("/usr/sbin/purge", [" "]),
             ("pmset", ["-a", "lowpowermode", "1"]),
+            ("pmset", ["-a", "disablesleep", "1"]),
             ("/usr/bin/../bin/pmset", ["-a", "lowpowermode", "1"]),
             ("/bin/sh", ["-c", "id"]),
             ("", [])
@@ -67,9 +85,12 @@ final class PrivilegedHelperCommandTests: XCTestCase {
         XCTAssertTrue(content.contains("#502 ALL=(root) NOPASSWD: /usr/bin/pmset -a lowpowermode 1"))
         XCTAssertTrue(content.contains("#502 ALL=(root) NOPASSWD: /usr/bin/pmset -b lowpowermode 0"))
         XCTAssertTrue(content.contains("#502 ALL=(root) NOPASSWD: /usr/bin/pmset -b lowpowermode 1"))
+        XCTAssertTrue(content.contains("#502 ALL=(root) NOPASSWD: /usr/bin/pmset -a disablesleep 0"))
+        XCTAssertTrue(content.contains("#502 ALL=(root) NOPASSWD: /usr/bin/pmset -a disablesleep 1"))
         XCTAssertTrue(content.contains("#502 ALL=(root) NOPASSWD: /usr/sbin/purge \"\""))
         XCTAssertFalse(content.contains("%admin"))
         XCTAssertFalse(content.contains("NOPASSWD: ALL"))
+        XCTAssertFalse(content.contains("*"))
 
         // Default parameter scopes to the current user's numeric UID.
         XCTAssertTrue(PrivilegedHelperCommand.sudoersContent().contains("#\(getuid()) ALL=(root) NOPASSWD:"))
@@ -130,6 +151,36 @@ final class PrivilegedHelperCommandTests: XCTestCase {
             PrivilegedHelperCommand.appleScriptLiteral("echo \"$stage\" \\ test"),
             "echo \\\"$stage\\\" \\\\ test"
         )
+    }
+
+    func testParseSleepDisabledFromPmsetOutput() {
+        let disabledSample = """
+        System-wide power settings:
+         SleepDisabled\t\t1
+         sleep                1 (sleep prevented by powerd)
+        """
+        XCTAssertEqual(PrivilegedHelperCommand.parseSleepDisabledFromPmsetOutput(disabledSample), true)
+
+        let enabledSample = """
+        System-wide power settings:
+         SleepDisabled\t\t0
+         displaysleep         10
+        """
+        XCTAssertEqual(PrivilegedHelperCommand.parseSleepDisabledFromPmsetOutput(enabledSample), false)
+
+        let missingSample = """
+        System-wide power settings:
+         displaysleep         10
+        """
+        XCTAssertNil(PrivilegedHelperCommand.parseSleepDisabledFromPmsetOutput(missingSample))
+        XCTAssertNil(PrivilegedHelperCommand.parseSleepDisabledFromPmsetOutput(" SleepDisabled 2\n"))
+    }
+
+    func testCrashGuardShellScriptSyntaxAndAllowlistedCommand() throws {
+        let script = PrivilegedHelperCommand.crashGuardShellScript
+        XCTAssertTrue(script.contains("trap 'exit 0' TERM INT"))
+        XCTAssertTrue(script.contains("exec /usr/bin/sudo -n /usr/bin/pmset -a disablesleep 0"))
+        try assertValidShellSyntax(script)
     }
 
     private func assertValidShellSyntax(_ script: String) throws {

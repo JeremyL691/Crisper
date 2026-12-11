@@ -7146,6 +7146,214 @@
     },
     "∞" : {
       "shouldTranslate" : false
+    },
+    "Active · On AC Power · Closed-Display" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已启用 · 接通电源 · 合盖不休眠"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已啟用 · 接通電源 · 闔蓋不休眠"
+          }
+        }
+      }
+    },
+    "Always Awake · Closed-Display" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "始终唤醒 · 合盖不休眠"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "始終喚醒 · 闔蓋不休眠"
+          }
+        }
+      }
+    },
+    "Always Awake · Lid sleep restored (≤20% battery)" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "始终唤醒 · 电量 ≤20% 已恢复合盖休眠"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "始終喚醒 · 電量 ≤20% 已恢復闔蓋休眠"
+          }
+        }
+      }
+    },
+    "Authorization needs updating to include Closed-Display Mode (pmset disablesleep)." : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "需要更新授权以包含合盖不休眠模式（pmset disablesleep）。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "需要更新授權以包含闔蓋不休眠模式（pmset disablesleep）。"
+          }
+        }
+      }
+    },
+    "Authorize Closed-Display Mode…" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "授权合盖不休眠模式…"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "授權闔蓋不休眠模式…"
+          }
+        }
+      }
+    },
+    "Authorize once for lid-closed wake" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "一次性授权以启用合盖保持运行"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "一次性授權以啟用闔蓋保持運行"
+          }
+        }
+      }
+    },
+    "Authorized — Closed-Display Mode, Power Saving Mode, and Free Up run without password prompts." : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已授权 — 合盖不休眠模式、省电模式与内存释放均无需重复输入密码。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已授權 — 闔蓋不休眠模式、低耗電模式與記憶體釋放皆無需重複輸入密碼。"
+          }
+        }
+      }
+    },
+    "Authorize…" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "授权…"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "授權…"
+          }
+        }
+      }
+    },
+    "Closed-Display, Power Saving & RAM Free Up" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "合盖不休眠、省电模式与内存释放"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "闔蓋不休眠、低耗電模式與記憶體釋放"
+          }
+        }
+      }
+    },
+    "Not authorized — authorize once for Closed-Display Mode, Power Saving Mode, and RAM Free Up." : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "未授权 — 一次性授权后即可免密使用合盖不休眠、省电模式与内存释放。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "未授權 — 一次性授權後即可免密使用闔蓋不休眠、低耗電模式與記憶體釋放。"
+          }
+        }
+      }
+    },
+    "Stay awake & lid-closed on AC · Pauses on battery" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "接通电源时唤醒且合盖不休眠 · 用电池时自动暂停"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "接通電源時喚醒且闔蓋不休眠 · 用電池時自動暫停"
+          }
+        }
+      }
+    },
+    "Stay awake on AC & battery · Closed-display above 20%" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "电源与电池均唤醒 · 电量高于 20% 支持合盖运行"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "電源與電池均喚醒 · 電量高於 20% 支援闔蓋運行"
+          }
+        }
+      }
+    },
+    "Update Authorization…" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "更新授权…"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "更新授權…"
+          }
+        }
+      }
     }
   },
   "version" : "1.0"

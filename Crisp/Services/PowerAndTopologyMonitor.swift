@@ -322,6 +322,31 @@ final class PowerAndTopologyMonitor {
         return sourceType == (kIOPMACPowerKey as String)
     }
 
+    /// Reads the MacBook's internal battery percentage (0...100), or `nil` on desktop Macs.
+    /// Strictly filters to `kIOPSInternalBatteryType` so Bluetooth mice/keyboards never skew
+    /// the closed-display battery safeguard.
+    static func readBatteryPercentage() -> Int? {
+        guard let blob = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
+              let list = IOPSCopyPowerSourcesList(blob)?.takeRetainedValue() as? [CFTypeRef] else {
+            return nil
+        }
+        let internalType = kIOPSInternalBatteryType as String
+        for source in list {
+            guard let desc = IOPSGetPowerSourceDescription(blob, source)?.takeUnretainedValue() as? [String: Any] else {
+                continue
+            }
+            guard (desc[kIOPSTypeKey as String] as? String) == internalType else { continue }
+            guard let current = desc[kIOPSCurrentCapacityKey as String] as? Int,
+                  let maxCap = desc[kIOPSMaxCapacityKey as String] as? Int,
+                  maxCap > 0 else {
+                continue
+            }
+            let pct = Int((Double(current) * 100.0 / Double(maxCap)).rounded())
+            return min(max(pct, 0), 100)
+        }
+        return nil
+    }
+
     static func readIsClamshellClosed() -> Bool {
         let rootDomain = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPMrootDomain"))
         guard rootDomain != IO_OBJECT_NULL else { return false }

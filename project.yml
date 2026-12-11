@@ -101,6 +101,7 @@ targets:
       - path: Crisp/Models/ArrangementSnap.swift
       - path: Crisp/Models/DebugReport.swift
       - path: Crisp/Models/KeepAwakePolicy.swift
+      - path: Crisp/Models/ClamshellSleepArbitration.swift
       - path: Crisp/Models/MenuBarAppearance.swift
       - path: Crisp/Models/SystemMonitorModels.swift
       - path: Crisp/Models/PrivilegedHelperCommand.swift

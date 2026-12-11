@@ -68,6 +68,16 @@ final class KeepAwakeStatusItem: NSObject {
             entry.state = keepAwake.mode == mode ? .on : .off
             menu.addItem(entry)
         }
+        if keepAwake.phase == .active && keepAwake.needsClosedDisplayAuthorization {
+            menu.addItem(.separator())
+            let auth = NSMenuItem(
+                title: String(localized: "Authorize Closed-Display Mode…"),
+                action: #selector(authorizeClosedDisplay),
+                keyEquivalent: ""
+            )
+            auth.target = self
+            menu.addItem(auth)
+        }
         if keepAwake.isEnabled {
             menu.addItem(.separator())
             let off = NSMenuItem(title: String(localized: "Turn Off"), action: #selector(turnOff), keyEquivalent: "")
@@ -80,8 +90,16 @@ final class KeepAwakeStatusItem: NSObject {
     private func statusHeaderTitle(for keepAwake: KeepAwakeService) -> String {
         switch keepAwake.phase {
         case .active:
-            return keepAwake.mode == .alwaysAwake
-                ? String(localized: "Always Awake")
+            if keepAwake.mode == .alwaysAwake {
+                if keepAwake.isClosedDisplayBatteryCutoffActive {
+                    return String(localized: "Always Awake · Lid sleep restored (≤20% battery)")
+                }
+                return keepAwake.isClosedDisplayActive
+                    ? String(localized: "Always Awake · Closed-Display")
+                    : String(localized: "Always Awake")
+            }
+            return keepAwake.isClosedDisplayActive
+                ? String(localized: "Active · On AC Power · Closed-Display")
                 : String(localized: "Active · On AC Power")
         case .suspendedOnBattery:
             return String(localized: "Paused on battery · Resumes on AC")
@@ -103,6 +121,10 @@ final class KeepAwakeStatusItem: NSObject {
         guard let raw = sender.representedObject as? String,
               let mode = KeepAwakeMode(rawValue: raw) else { return }
         KeepAwakeService.shared.selectMode(mode)
+    }
+
+    @objc private func authorizeClosedDisplay() {
+        KeepAwakeService.shared.authorizeClosedDisplayMode()
     }
 
     @objc private func turnOff() {

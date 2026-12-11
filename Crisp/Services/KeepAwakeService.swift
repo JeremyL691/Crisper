@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import Foundation
 import IOKit.ps
 import IOKit.pwr_mgt
@@ -12,9 +13,10 @@ private func keepAwakePowerSourceCallback(_ context: UnsafeMutableRawPointer?) {
     }
 }
 
-/// Manages dual-mode IOKit power assertions (`Always Awake` and `On AC Power`) that keep
-/// the display and system awake on demand and release cleanly on battery unplug when in
-/// `On AC Power` mode.
+/// Manages dual-mode IOKit power assertions (`Always Awake` and `On AC Power`) fused with
+/// Closed-Display Mode (`pmset -a disablesleep 1/0` via `ClamshellGuardService`) so closing the
+/// lid keeps the Mac awake on AC (and above 20% battery in Always Awake) and restores normal
+/// sleep immediately on unplug, low battery, toggle off, or exit.
 @MainActor
 final class KeepAwakeService: ObservableObject {
     static let shared = KeepAwakeService()
@@ -25,7 +27,11 @@ final class KeepAwakeService: ObservableObject {
     @Published private(set) var config: KeepAwakeConfig
     @Published private(set) var phase: KeepAwakePhase = .disabled
     @Published private(set) var isOnACPower: Bool
+    @Published private(set) var batteryPercent: Int?
     @Published private(set) var isActive: Bool = false
+    @Published private(set) var isClosedDisplayActive: Bool = false
+    @Published private(set) var isClosedDisplayBatteryCutoffActive: Bool = false
+    @Published private(set) var needsClosedDisplayAuthorization: Bool = false
 
     var isEnabled: Bool { config.isEnabled }
     var mode: KeepAwakeMode { config.mode }
@@ -36,17 +42,40 @@ final class KeepAwakeService: ObservableObject {
     private var monitoringStarted = false
     private var powerSourceRunLoopSource: CFRunLoopSource?
     private var wakeObserver: NSObjectProtocol?
+    private var clamshellCancellables = Set<AnyCancellable>()
 
     private init() {
         let initialConfig = Self.loadConfig()
         let onAC = PowerAndTopologyMonitor.readIsOnACPower()
-        config = initialConfig
-        isOnACPower = onAC
-        phase = KeepAwakePolicy.evaluate(
+        let battery = PowerAndTopologyMonitor.readBatteryPercentage()
+        let decision = KeepAwakePolicy.evaluate(
             config: initialConfig,
             isOnACPower: onAC,
+            batteryPercent: battery,
             isDisabledByPolicy: Self.isDisabledByPolicy
-        ).phase
+        )
+        config = initialConfig
+        isOnACPower = onAC
+        batteryPercent = battery
+        phase = decision.phase
+        isClosedDisplayBatteryCutoffActive = decision.isClosedDisplayBatteryCutoffActive
+
+        let clamshell = ClamshellGuardService.shared
+        isClosedDisplayActive = clamshell.isSystemSleepDisabled
+        needsClosedDisplayAuthorization = clamshell.needsClosedDisplayAuthorization
+
+        clamshell.$isSystemSleepDisabled
+            .removeDuplicates()
+            .sink { [weak self] active in
+                self?.isClosedDisplayActive = active
+            }
+            .store(in: &clamshellCancellables)
+        clamshell.$needsClosedDisplayAuthorization
+            .removeDuplicates()
+            .sink { [weak self] needed in
+                self?.needsClosedDisplayAuthorization = needed
+            }
+            .store(in: &clamshellCancellables)
     }
 
     /// True when a configuration profile sets `crisp.disableKeepAwake` = true; managed
@@ -93,7 +122,9 @@ final class KeepAwakeService: ObservableObject {
         }
         monitoringStarted = false
         releaseAllAssertions()
+        ClamshellGuardService.shared.clearKeepAwakeLeaseForShutdown()
         isActive = false
+        isClosedDisplayBatteryCutoffActive = false
         phase = .disabled
     }
 
@@ -110,7 +141,10 @@ final class KeepAwakeService: ObservableObject {
         }
         config.isEnabled = enabled
         persistConfig()
-        evaluate(reason: enabled ? "UserEnabled" : "UserDisabled")
+        evaluate(
+            reason: enabled ? "UserEnabled" : "UserDisabled",
+            promptAuthorizationIfNeeded: enabled
+        )
     }
 
     func setActive(_ on: Bool) {
@@ -121,7 +155,7 @@ final class KeepAwakeService: ObservableObject {
         guard config.mode != mode else { return }
         config.mode = mode
         persistConfig()
-        evaluate(reason: "ModeChanged")
+        evaluate(reason: "ModeChanged", promptAuthorizationIfNeeded: config.isEnabled)
     }
 
     func selectMode(_ mode: KeepAwakeMode) {
@@ -132,7 +166,12 @@ final class KeepAwakeService: ObservableObject {
         config.mode = mode
         config.isEnabled = true
         persistConfig()
-        evaluate(reason: "ModeSelected")
+        evaluate(reason: "ModeSelected", promptAuthorizationIfNeeded: true)
+    }
+
+    /// Explicitly prompts for one-time administrator authorization to enable Closed-Display Mode.
+    func authorizeClosedDisplayMode() {
+        ClamshellGuardService.shared.authorizeClosedDisplayMode()
     }
 
     func syncForPowerSourceChange() {
@@ -151,21 +190,31 @@ final class KeepAwakeService: ObservableObject {
 
     // MARK: - Evaluation & Assertions
 
-    private func evaluate(reason: String, trigger: KeepAwakeEvaluationTrigger = .control) {
+    private func evaluate(
+        reason: String,
+        trigger: KeepAwakeEvaluationTrigger = .control,
+        promptAuthorizationIfNeeded: Bool = false
+    ) {
         let onAC = PowerAndTopologyMonitor.readIsOnACPower()
+        let battery = PowerAndTopologyMonitor.readBatteryPercentage()
         isOnACPower = onAC
+        batteryPercent = battery
 
         let previousPhase = phase
+        let previousCutoff = isClosedDisplayBatteryCutoffActive
         let decision = KeepAwakePolicy.evaluate(
             config: config,
             isOnACPower: onAC,
+            batteryPercent: battery,
             isDisabledByPolicy: Self.isDisabledByPolicy
         )
         phase = decision.phase
+        isClosedDisplayBatteryCutoffActive = decision.isClosedDisplayBatteryCutoffActive
 
-        if previousPhase != decision.phase {
+        if previousPhase != decision.phase || previousCutoff != decision.isClosedDisplayBatteryCutoffActive {
+            let batDesc = battery.map { "\($0)%" } ?? "none"
             Self.log.notice(
-                "[\(reason, privacy: .public)] keep-awake \(previousPhase.rawValue, privacy: .public) -> \(decision.phase.rawValue, privacy: .public) (mode=\(self.config.mode.rawValue, privacy: .public), ac=\(onAC, privacy: .public))"
+                "[\(reason, privacy: .public)] keep-awake \(previousPhase.rawValue, privacy: .public) -> \(decision.phase.rawValue, privacy: .public) (mode=\(self.config.mode.rawValue, privacy: .public), ac=\(onAC, privacy: .public), bat=\(batDesc, privacy: .public), disableSleep=\(decision.shouldDisableSystemSleep, privacy: .public))"
             )
         }
 
@@ -195,6 +244,13 @@ final class KeepAwakeService: ObservableObject {
             releaseAllAssertions()
             isActive = false
         }
+
+        // Fuse Closed-Display Mode directly into Keep Awake via ClamshellGuardService's
+        // dual-lease arbiter; never prompt silently on startup/power/wake events.
+        ClamshellGuardService.shared.setKeepAwakeClamshellLease(
+            decision.shouldDisableSystemSleep,
+            promptIfNeeded: promptAuthorizationIfNeeded
+        )
     }
 
     private func ensureAssertion(id: inout IOPMAssertionID, type: String, name: String) {
