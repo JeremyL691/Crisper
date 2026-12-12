@@ -1,5 +1,13 @@
 import Foundation
 
+/// Conservative power-source reading distinguishing confirmed AC, confirmed battery/UPS,
+/// and transient/unreadable IOKit states on battery-equipped laptops.
+enum PowerSourceState: String, Codable, Equatable, Sendable {
+    case ac
+    case battery
+    case unknown
+}
+
 enum KeepAwakeMode: String, Codable, CaseIterable, Identifiable, Equatable, Sendable {
     case alwaysAwake
     case onACPower
@@ -56,6 +64,22 @@ enum KeepAwakePolicy {
         batteryPercent: Int? = nil,
         isDisabledByPolicy: Bool = false
     ) -> KeepAwakeDecision {
+        evaluate(
+            config: config,
+            powerSource: isOnACPower ? .ac : .battery,
+            batteryPercent: batteryPercent,
+            hasInternalBattery: batteryPercent != nil,
+            isDisabledByPolicy: isDisabledByPolicy
+        )
+    }
+
+    static func evaluate(
+        config: KeepAwakeConfig,
+        powerSource: PowerSourceState,
+        batteryPercent: Int? = nil,
+        hasInternalBattery: Bool = false,
+        isDisabledByPolicy: Bool = false
+    ) -> KeepAwakeDecision {
         guard !isDisabledByPolicy, config.isEnabled else {
             return KeepAwakeDecision(
                 phase: .disabled,
@@ -67,16 +91,39 @@ enum KeepAwakePolicy {
 
         switch config.mode {
         case .alwaysAwake:
-            let lowBatteryCutoff = !isOnACPower
-                && (batteryPercent.map { $0 <= batteryClosedDisplayCutoffPercent } ?? false)
-            return KeepAwakeDecision(
-                phase: .active,
-                shouldHoldAssertion: true,
-                shouldDisableSystemSleep: !lowBatteryCutoff,
-                isClosedDisplayBatteryCutoffActive: lowBatteryCutoff
-            )
+            switch powerSource {
+            case .ac:
+                return KeepAwakeDecision(
+                    phase: .active,
+                    shouldHoldAssertion: true,
+                    shouldDisableSystemSleep: true,
+                    isClosedDisplayBatteryCutoffActive: false
+                )
+            case .unknown:
+                // Conservative: never assume AC or sufficient charge when power source is unreadable.
+                return KeepAwakeDecision(
+                    phase: .active,
+                    shouldHoldAssertion: true,
+                    shouldDisableSystemSleep: false,
+                    isClosedDisplayBatteryCutoffActive: hasInternalBattery
+                )
+            case .battery:
+                let lowBatteryCutoff: Bool
+                if let pct = batteryPercent {
+                    lowBatteryCutoff = pct <= batteryClosedDisplayCutoffPercent
+                } else {
+                    // On battery-equipped laptops, unreadable battery % conservatively blocks global sleep disable.
+                    lowBatteryCutoff = hasInternalBattery
+                }
+                return KeepAwakeDecision(
+                    phase: .active,
+                    shouldHoldAssertion: true,
+                    shouldDisableSystemSleep: !lowBatteryCutoff,
+                    isClosedDisplayBatteryCutoffActive: lowBatteryCutoff
+                )
+            }
         case .onACPower:
-            if isOnACPower {
+            if powerSource == .ac {
                 return KeepAwakeDecision(
                     phase: .active,
                     shouldHoldAssertion: true,

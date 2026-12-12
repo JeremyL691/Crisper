@@ -31,6 +31,9 @@ struct CrispControlDisplay: Codable, Equatable {
     /// from every macOS display list, so its `id` is only the last-known value and
     /// `uuid` is the selector that finds it again. Absent from replies of older Crisps.
     let connected: Bool?
+    /// True when the display is online in macOS, but a prior reconnect's DDC switch back
+    /// to this Mac failed and can still be retried via `display connect` (P1-6).
+    let pendingInputRestore: Bool?
 
     init(
         id: UInt32,
@@ -41,7 +44,8 @@ struct CrispControlDisplay: Codable, Equatable {
         uuid: String? = nil,
         resolution: CrispControlResolution? = nil,
         brightnessBackend: CrispControlBrightnessBackend? = nil,
-        connected: Bool? = nil
+        connected: Bool? = nil,
+        pendingInputRestore: Bool? = nil
     ) {
         self.id = id
         self.name = name
@@ -52,6 +56,7 @@ struct CrispControlDisplay: Codable, Equatable {
         self.resolution = resolution
         self.brightnessBackend = brightnessBackend
         self.connected = connected
+        self.pendingInputRestore = pendingInputRestore
     }
 }
 struct CrispControlBrightnessBoostState: Codable, Equatable {
@@ -669,7 +674,10 @@ enum CrispControlModel {
             resolution: display.resolution, brightnessBackend: display.brightnessBackend,
             connected: connect
         )
-        let change = connected == connect ? nil : CrispControlConnectionChange(uuid: uuid, connect: connect)
+        let needsInputRetry = (request.command == .connectDisplay && connected && display.pendingInputRestore == true)
+        let change = (connected == connect && !needsInputRetry)
+            ? nil
+            : CrispControlConnectionChange(uuid: uuid, connect: connect)
         return .init(.success(display: settled), nil, nil, nil, change)
     }
 
@@ -1022,6 +1030,29 @@ enum CrispControlCLIModel {
         // The window server takes up to 2 s, then the mode list is read again.
         case .setRotation: return 10
         default: return 2
+        }
+    }
+    /// Maximum queue-wait budget on the server before a queued connection change is skipped
+    /// rather than firing after the client's receive timeout already expired (P2-5).
+    static func serverQueueTimeoutSeconds(for command: CrispControlRequest.Command) -> TimeInterval {
+        max(1.5, Double(receiveTimeoutSeconds(for: command)) - 1.0)
+    }
+    /// Recovery guidance printed by `crisperctl` when a mutating command's reply times out
+    /// or is lost, reminding callers that WindowServer may still complete the change (P2-5).
+    static func timeoutRecoveryMessage(for command: CrispControlRequest.Command) -> String? {
+        switch command {
+        case .setHDR:
+            return "HDR response timed out or was lost; result is unknown; \(CrispControlModel.hdrUncertainRecovery)"
+        case .connectDisplay, .disconnectDisplay, .toggleDisplay, .setInput:
+            return "display change timed out or was lost; result is unknown — run 'display list' before retrying"
+        case .setVirtualDisplay:
+            return "virtual display change timed out or was lost; result is unknown — run 'virtual list' before retrying"
+        case .applyPreset:
+            return "preset apply timed out or was lost; result is unknown — run 'preset list' and 'display list' before retrying"
+        case .setRotation:
+            return "rotation change timed out or was lost; result is unknown — run 'display rotation get' before retrying"
+        default:
+            return nil
         }
     }
     static func parse(arguments: [String]) -> ParseResult {

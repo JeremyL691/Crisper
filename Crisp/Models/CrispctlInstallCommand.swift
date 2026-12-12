@@ -47,8 +47,14 @@ enum CrispctlInstallCommand {
               !bundledPath.contains("/AppTranslocation/"),
               fileManager.isExecutableFile(atPath: bundledPath) else { return nil }
 
-        let resolvedURL = URL(fileURLWithPath: bundledPath).resolvingSymlinksInPath()
-        let resolvedPath = resolvedURL.path
+        let resolvedPath: String
+        if let real = Darwin.realpath(bundledPath, nil) {
+            resolvedPath = String(cString: real)
+            free(real)
+        } else {
+            resolvedPath = URL(fileURLWithPath: bundledPath).resolvingSymlinksInPath().path
+        }
+        let resolvedURL = URL(fileURLWithPath: resolvedPath)
         guard isSafePath(resolvedPath),
               !resolvedPath.contains("/AppTranslocation/"),
               resolvedPath.hasSuffix("/Contents/MacOS/crisperctl"),
@@ -69,13 +75,37 @@ enum CrispctlInstallCommand {
         return resolvedPath
     }
 
-    /// Ensures neither `binDir` nor its parent (`parentParent`) is a symlink.
+    /// Ensures neither `binDir` nor any ancestor up to `/` is a symlink.
     static func hasSafeParents(forLinkPath linkPath: String) -> Bool {
-        let linkURL = URL(fileURLWithPath: linkPath)
-        let binDir = linkURL.deletingLastPathComponent().path
-        let parentParent = linkURL.deletingLastPathComponent().deletingLastPathComponent().path
-        guard isSafePath(binDir), isSafePath(parentParent) else { return false }
-        return !isSymlink(parentParent) && !isSymlink(binDir)
+        let binDir = normalizedDirectory(URL(fileURLWithPath: linkPath).deletingLastPathComponent().path)
+        guard isSafePath(binDir), binDir.hasPrefix("/") else { return false }
+        for ancestor in ancestorPaths(of: binDir) where isSymlink(ancestor) {
+            return false
+        }
+        return true
+    }
+
+    /// Strict pre-flight verification before entering the administrator-privileged install/uninstall
+    /// path (P2-3): every existing ancestor from `/` through `binDirectory` MUST be a real directory
+    /// (not a symlink), owned by an allowed UID (default: `root` / `0` only), and neither group- nor
+    /// world-writable (`(mode & 0o022) == 0`).
+    static func hasSafePrivilegedParents(
+        forBinDirectory binDirectory: String = defaultBinDirectory,
+        allowedOwnerUIDs: Set<uid_t> = [0]
+    ) -> Bool {
+        guard let paths = safeDirectoryPaths(binDirectory), !allowedOwnerUIDs.isEmpty else { return false }
+        for ancestor in ancestorPaths(of: paths.binDir) {
+            var info = stat()
+            if lstat(ancestor, &info) != 0 {
+                return errno == ENOENT
+            }
+            guard (info.st_mode & S_IFMT) == S_IFDIR,
+                  allowedOwnerUIDs.contains(info.st_uid),
+                  (info.st_mode & 0o022) == 0 else {
+                return false
+            }
+        }
+        return true
     }
 
     /// Inspects `linkPath` without following it to decide whether unprivileged install can proceed.
@@ -95,88 +125,155 @@ enum CrispctlInstallCommand {
     }
 
     /// Builds the privileged install script for `binDirectory/crisperctl` -> `targetPath`.
-    /// Never passes a trailing slash to `/bin/ln -sh`, guards parent dirs against symlinks,
-    /// refuses regular files/directories/foreign symlinks, and replaces only a dangling symlink
-    /// whose target matches a moved `Crisper.app` or `Crisp.app` bundle.
+    /// Eliminates parent-directory TOCTOU (P2-3): walks every ancestor from `/` through `binDir`,
+    /// asserting via BSD `stat(1)` (`lstat`) that each component is a real directory owned by an
+    /// allowed UID (default: `root` only) with no group/other write bits (`0o022`), creates missing
+    /// suffix directories one component at a time with `0755`, re-verifies `cd -P` / `pwd -P`, and
+    /// performs all link operations strictly on `./crisperctl`.
     static func installScript(
         targetPath: String,
-        binDirectory: String = defaultBinDirectory
+        binDirectory: String = defaultBinDirectory,
+        allowedOwnerUIDs: [uid_t] = [0]
     ) -> String? {
         guard isSafePath(targetPath),
               targetPath.hasPrefix("/"),
               targetPath.hasSuffix("/Contents/MacOS/crisperctl"),
+              !allowedOwnerUIDs.isEmpty,
               let paths = safeDirectoryPaths(binDirectory) else { return nil }
 
-        let qParent = shellQuote(paths.parentParent)
+        let ancestors = ancestorPaths(of: paths.binDir)
         let qBin = shellQuote(paths.binDir)
-        let qLink = shellQuote(paths.linkPath)
         let qTarget = shellQuote(targetPath)
         let qError = shellQuote("Something already exists at \(paths.linkPath).")
 
-        return """
-        set -eu
-        [ ! -L \(qParent) ]
-        [ ! -L \(qBin) ]
-        /bin/mkdir -p \(qBin)
-        [ ! -L \(qParent) ]
-        [ ! -L \(qBin) ]
-        [ -d \(qBin) ]
-        if [ -L \(qLink) ]; then
-            if [ -e \(qLink) ]; then
+        var lines: [String] = [
+            "set -eu",
+            ownerCheckShellFunction(allowedOwnerUIDs: allowedOwnerUIDs),
+            verifyDirectoryShellFunction,
+            "verify_dir '/'"
+        ]
+        for ancestor in ancestors where ancestor != "/" {
+            let qAncestor = shellQuote(ancestor)
+            lines.append("if [ -L \(qAncestor) ]; then exit 1; fi")
+            lines.append("if [ ! -e \(qAncestor) ]; then /bin/mkdir -m 0755 \(qAncestor); fi")
+            lines.append("verify_dir \(qAncestor)")
+        }
+        lines.append("""
+        [ ! -L \(qTarget) ]
+        [ -f \(qTarget) ]
+        [ -x \(qTarget) ]
+        target_mode=$(/usr/bin/stat -f '%Lp' \(qTarget))
+        [ $(( (0$target_mode & 002) )) -eq 0 ] || exit 1
+        cd -P \(qBin)
+        [ "$(/bin/pwd -P)" = \(qBin) ] || exit 1
+        verify_dir '.'
+        if [ -L './\(linkName)' ]; then
+            if [ -e './\(linkName)' ]; then
                 echo \(qError) >&2
                 exit 1
             fi
-            destination=$(/usr/bin/readlink \(qLink))
+            destination=$(/usr/bin/readlink './\(linkName)')
             case "$destination" in
                 /*/Crisper.app/Contents/MacOS/crisperctl|/Crisper.app/Contents/MacOS/crisperctl)
-                    /bin/unlink \(qLink)
+                    /bin/unlink './\(linkName)'
                     ;;
                 /*/Crisp.app/Contents/MacOS/crisperctl|/Crisp.app/Contents/MacOS/crisperctl)
-                    /bin/unlink \(qLink)
+                    /bin/unlink './\(linkName)'
                     ;;
                 *)
                     echo \(qError) >&2
                     exit 1
                     ;;
             esac
-        elif [ -e \(qLink) ]; then
+        elif [ -e './\(linkName)' ]; then
             echo \(qError) >&2
             exit 1
         fi
-        /bin/ln -sh \(qTarget) \(qLink)
-        """
+        /bin/ln -sh \(qTarget) './\(linkName)'
+        """)
+        return lines.joined(separator: "\n")
     }
 
-    /// Builds the privileged uninstall script, guarding parent dirs and verifying the symlink
-    /// still points to this app's validated target before unlinking with `/bin/unlink`.
+    /// Builds the privileged uninstall script, walking and verifying every ancestor from `/`
+    /// through `binDir` (real directory, allowed owner UID default `root`, no group/other write),
+    /// confirming `cd -P` / `pwd -P`, and unlinking `./crisperctl` only if it matches this bundle.
     static func uninstallScript(
         resolvedTargetPath: String,
         bundledPath: String,
-        binDirectory: String = defaultBinDirectory
+        binDirectory: String = defaultBinDirectory,
+        allowedOwnerUIDs: [uid_t] = [0]
     ) -> String? {
         guard isSafePath(resolvedTargetPath),
               isSafePath(bundledPath),
               resolvedTargetPath.hasPrefix("/"),
               bundledPath.hasPrefix("/"),
+              !allowedOwnerUIDs.isEmpty,
               let paths = safeDirectoryPaths(binDirectory) else { return nil }
 
-        let qParent = shellQuote(paths.parentParent)
+        let ancestors = ancestorPaths(of: paths.binDir)
         let qBin = shellQuote(paths.binDir)
-        let qLink = shellQuote(paths.linkPath)
         let qResolved = shellQuote(resolvedTargetPath)
         let qBundled = shellQuote(bundledPath)
 
-        return """
-        set -eu
-        [ ! -L \(qParent) ]
-        [ ! -L \(qBin) ]
-        [ -L \(qLink) ]
-        destination=$(/usr/bin/readlink \(qLink))
+        var lines: [String] = [
+            "set -eu",
+            ownerCheckShellFunction(allowedOwnerUIDs: allowedOwnerUIDs),
+            verifyDirectoryShellFunction
+        ]
+        for ancestor in ancestors {
+            lines.append("verify_dir \(shellQuote(ancestor))")
+        }
+        lines.append("""
+        cd -P \(qBin)
+        [ "$(/bin/pwd -P)" = \(qBin) ] || exit 1
+        verify_dir '.'
+        [ -L './\(linkName)' ]
+        destination=$(/usr/bin/readlink './\(linkName)')
         if [ "$destination" != \(qResolved) ] && [ "$destination" != \(qBundled) ]; then
             exit 1
         fi
-        /bin/unlink \(qLink)
+        /bin/unlink './\(linkName)'
+        """)
+        return lines.joined(separator: "\n")
+    }
+
+    private static let verifyDirectoryShellFunction = """
+        verify_dir() {
+            meta=$(/usr/bin/stat -f '%HT:%u:%Lp' "$1")
+            type="${meta%%:*}"
+            rest="${meta#*:}"
+            uid="${rest%%:*}"
+            mode="${rest#*:}"
+            [ "$type" = "Directory" ] || exit 1
+            check_owner "$uid" || exit 1
+            [ $(( (0$mode & 022) )) -eq 0 ] || exit 1
+        }
         """
+
+    private static func ownerCheckShellFunction(allowedOwnerUIDs: [uid_t]) -> String {
+        let pattern = Array(Set(allowedOwnerUIDs)).sorted().map(String.init).joined(separator: "|")
+        return """
+        check_owner() {
+            case "$1" in
+                \(pattern)) return 0 ;;
+                *) return 1 ;;
+            esac
+        }
+        """
+    }
+
+    static func ancestorPaths(of normalizedPath: String) -> [String] {
+        let clean = normalizedDirectory(normalizedPath)
+        guard clean.hasPrefix("/") else { return [] }
+        if clean == "/" { return ["/"] }
+        let components = clean.split(separator: "/").map(String.init)
+        var result: [String] = ["/"]
+        var current = ""
+        for part in components {
+            current += "/\(part)"
+            result.append(current)
+        }
+        return result
     }
 
     private static func normalizedDirectory(_ path: String) -> String {

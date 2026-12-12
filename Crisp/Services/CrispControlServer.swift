@@ -102,7 +102,7 @@ final class CrispControlServer {
     private nonisolated func serve(_ client: Int32) async {
         let data: Data
         switch Self.read(client) {
-        case let .frame(request): data = await response(to: request)
+        case let .frame(request): data = await response(to: request, clientFD: client)
         case let .failure(message): data = CrispControlModel.encode(.failure(message))
         case .incomplete: data = CrispControlModel.encode(.failure("request read failed"))
         }
@@ -116,21 +116,44 @@ final class CrispControlServer {
     /// hold the line for seconds.
     private var connectionChain: Task<Void, Never>?
 
-    private func response(to request: Data) async -> Data {
-        guard Self.changesConnection(request) else { return await reply(to: request) }
+    private func response(to request: Data, clientFD: Int32 = -1) async -> Data {
+        guard let command = Self.queuedConnectionCommand(request) else {
+            return await reply(to: request)
+        }
+        let deadline = CFAbsoluteTimeGetCurrent() + CrispControlCLIModel.serverQueueTimeoutSeconds(for: command)
         let previous = connectionChain
         let task = Task { @MainActor in
             await previous?.value
-            return await self.reply(to: request)
+            switch CrispControlQueueGate.evaluate(
+                now: CFAbsoluteTimeGetCurrent(),
+                deadline: deadline,
+                isClientAlive: { CrispControlQueueGate.isSocketClientAlive(clientFD) }
+            ) {
+            case .execute:
+                return await self.reply(to: request)
+            case .skippedTimedOut:
+                return CrispControlModel.encode(
+                    .failure("request timed out while queued; no changes were made")
+                )
+            case .skippedClientDisconnected:
+                return CrispControlModel.encode(
+                    .failure("client disconnected before queued request started; no changes were made")
+                )
+            }
         }
         connectionChain = Task { _ = await task.value }
         return await task.value
     }
 
-    private nonisolated static func changesConnection(_ request: Data) -> Bool {
-        switch (try? JSONDecoder().decode(CrispControlRequest.self, from: request))?.command {
-        case .connectDisplay, .disconnectDisplay, .toggleDisplay, .setInput, .setVirtualDisplay: return true
-        default: return false
+    private nonisolated static func queuedConnectionCommand(_ request: Data) -> CrispControlRequest.Command? {
+        guard let command = (try? JSONDecoder().decode(CrispControlRequest.self, from: request))?.command else {
+            return nil
+        }
+        switch command {
+        case .connectDisplay, .disconnectDisplay, .toggleDisplay, .setInput, .setVirtualDisplay:
+            return command
+        default:
+            return nil
         }
     }
 
@@ -157,7 +180,10 @@ final class CrispControlServer {
                 uuid: display.displayUUID,
                 resolution: resolution,
                 brightnessBackend: BrightnessService.shared.brightnessBackend(for: display),
-                connected: true
+                connected: true,
+                pendingInputRestore: PhysicalDisplayToggleService.shared.hasIncompleteInputRestore(
+                    uuid: display.displayUUID
+                ) ? true : nil
             )
         }
         // Plus the displays Crisp is holding disconnected. They are gone from

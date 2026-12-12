@@ -1,6 +1,54 @@
 {
   "sourceLanguage" : "en",
   "strings" : {
+    "No physical display could be confirmed online yet. Reconnect one before quitting to avoid a black screen." : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "尚无法确认已断开的物理显示器重新在线。请先恢复物理显示器后再退出，以免黑屏。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "尚無法確認已中斷連線的實體顯示器重新上線。請先恢復實體顯示器後再結束，以免黑畫面。"
+          }
+        }
+      }
+    },
+    "Crisper stayed open to keep your display active" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Crisper 保持运行以防止屏幕黑屏"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Crisper 維持執行以防止畫面變黑"
+          }
+        }
+      }
+    },
+    "Could not save display connection state. Try reconnecting again." : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "无法保存显示器连接状态，请尝试重新连接。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "無法儲存顯示器連線狀態，請嘗試重新連線。"
+          }
+        }
+      }
+    },
     "Could not save presets. Try again." : {
       "localizations" : {
         "zh-Hans" : {
@@ -7351,6 +7399,102 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "更新授權…"
+          }
+        }
+      }
+    },
+    "Could not restore normal sleep (SleepDisabled=0), so authorization was kept: %@" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "未能确认恢复正常休眠（SleepDisabled=0），已保留管理员授权：%@"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "未能確認恢復正常睡眠（SleepDisabled=0），已保留管理員授權：%@"
+          }
+        }
+      }
+    },
+    "Administrator prompt timed out." : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "管理员授权提示已超时。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "管理員授權提示已逾時。"
+          }
+        }
+      }
+    },
+    "Display configuration timed out; result is unknown. Check display status before retrying." : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "显示器配置超时，结果未知。请在重试前检查显示器状态。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "顯示器設定逾時，結果未知。請在重試前檢查顯示器狀態。"
+          }
+        }
+      }
+    },
+    "Input switch back to Mac pending" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "待将显示器输入源切回 Mac"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "待將顯示器輸入來源切回 Mac"
+          }
+        }
+      }
+    },
+    "Retry Input" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "重试切回"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "重試切回"
+          }
+        }
+      }
+    },
+    "Dismiss" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "忽略"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "忽略"
           }
         }
       }

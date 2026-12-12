@@ -58,6 +58,7 @@ targets:
       - path: Sources/crispctl
       - path: Crisp/Models/CrispControlModel.swift
       - path: Crisp/Models/BrightnessKeySteps.swift
+      - path: Crisp/Models/PowerGuardLocking.swift
     settings:
       base:
         PRODUCT_NAME: crisperctl
@@ -108,11 +109,16 @@ targets:
       - path: Crisp/Models/PhysicalDisplayReconnectPolicy.swift
       - path: Crisp/Models/CrispctlInstallCommand.swift
       - path: Crisp/Models/PanelLifecyclePolicy.swift
+      - path: Crisp/Models/SubprocessRunner.swift
+      - path: Crisp/Models/PowerTopologyPolicy.swift
+      - path: Crisp/Models/DisplayLifecycleGuards.swift
+      - path: Crisp/Models/PowerGuardLocking.swift
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.crisper.tests
         GENERATE_INFOPLIST_FILE: YES
         SWIFT_VERSION: "6.0"
+        SWIFT_OBJC_BRIDGING_HEADER: Crisp/Crisp-Bridging-Header.h
         TEST_HOST: ""
         BUNDLE_LOADER: ""
 

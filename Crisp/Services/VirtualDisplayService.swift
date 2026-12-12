@@ -40,7 +40,7 @@ final class VirtualDisplayService: ObservableObject, @unchecked Sendable {
         smartConfig = initialConfig
         configs = [initialConfig.asLegacy]
         liveInput = SmartVirtualDisplayInput(
-            isOnACPower: PowerAndTopologyMonitor.readIsOnACPower(),
+            powerSource: PowerAndTopologyMonitor.readPowerSourceState(),
             isClamshellClosed: PowerAndTopologyMonitor.readIsClamshellClosed(),
             activePhysicalExternalCount: 0,
             activeBuiltinCount: 0
@@ -126,6 +126,8 @@ final class VirtualDisplayService: ObservableObject, @unchecked Sendable {
 
     var isSmartDummyMounted: Bool { !activeConfigIDs.isEmpty }
     var isSmartDummyEnabled: Bool { smartConfig.isEnabled }
+    var hasActiveDisconnectHold: Bool { teardownGate.isHeld }
+    var mountedSmartDummyDisplayID: CGDirectDisplayID? { activeDisplayObjects[smartConfig.id]?.displayID }
 
     private enum MountOutcome {
         case mounted
@@ -155,10 +157,12 @@ final class VirtualDisplayService: ObservableObject, @unchecked Sendable {
     private var evaluationPumpRunning = false
     private var pendingEvaluationReason: String?
     private var scheduledEvaluationTask: Task<Void, Never>?
+    private var unknownPowerResampleAttempts = 0
     private var settleTasks: [Task<Void, Never>] = []
-    /// Held while PhysicalDisplayToggleService is disabling the last physical display after
-    /// pre-mounting Smart Dummy, preventing an intermediate evaluation from yielding mid-transaction.
-    private var lastPhysicalDisconnectHoldCount = 0
+    /// Held while PhysicalDisplayToggleService is disabling/blinking the last physical display,
+    /// blocking ALL non-shutdown Smart Dummy teardown paths until the commit settles (R3-4).
+    private var teardownGate = SmartDummyTeardownGate()
+    private var pendingGeometryRebuild = false
 
     private func withTransitionLock<T>(_ operation: () async -> T) async -> T {
         if isTransitionLocked {
@@ -191,7 +195,7 @@ final class VirtualDisplayService: ObservableObject, @unchecked Sendable {
             guard let self else { return false }
             return self.smartConfig.isEnabled
                 && self.smartConfig.clamshellGuardEnabled
-                && PowerAndTopologyMonitor.readIsOnACPower()
+                && PowerAndTopologyMonitor.readPowerSourceState() == .ac
                 && PowerAndTopologyMonitor.readIsClamshellClosed()
         }
         clamshellGuard.shouldPromoteHeadlessACWake = { [weak self] in
@@ -247,7 +251,7 @@ final class VirtualDisplayService: ObservableObject, @unchecked Sendable {
         monitoringStarted = false
 
         // Destroy virtual display BEFORE releasing assertions on shutdown.
-        destroyActiveVirtualDisplay(reason: "Shutdown")
+        _ = destroyActiveVirtualDisplay(reason: "Shutdown", allowDuringHold: true)
         destroyingDisplayIDs.removeAll()
         clamshellGuard.shutdown()
         phase = .disabled
@@ -306,12 +310,12 @@ final class VirtualDisplayService: ObservableObject, @unchecked Sendable {
                 || old.name != updated.name
 
             if geometryChanged, let existingID = self.activeDisplayObjects[updated.id]?.displayID {
-                self.isTransitioning = true
-                self.destroyingDisplayIDs.insert(existingID)
-                self.destroyActiveVirtualDisplay(reason: "ConfigChanged", keepDestroyingID: true)
-                await self.waitForDisplayOffline(existingID)
-                self.destroyingDisplayIDs.remove(existingID)
-                self.isTransitioning = false
+                if self.teardownGate.isHeld {
+                    _ = self.teardownGate.canDestroy()
+                    self.pendingGeometryRebuild = true
+                } else {
+                    await self.rebuildVirtualDisplayForConfigChangeLocked(existingID: existingID)
+                }
             } else if old.startsHiDPI != updated.startsHiDPI,
                       let existingID = self.activeDisplayObjects[updated.id]?.displayID {
                 await self.ensureConfiguredMode(existingID, config: updated)
@@ -322,20 +326,40 @@ final class VirtualDisplayService: ObservableObject, @unchecked Sendable {
         }
     }
 
+    private func rebuildVirtualDisplayForConfigChangeLocked(existingID: CGDirectDisplayID) async {
+        pendingGeometryRebuild = false
+        isTransitioning = true
+        destroyingDisplayIDs.insert(existingID)
+        _ = destroyActiveVirtualDisplay(reason: "ConfigChanged", keepDestroyingID: true)
+        await waitForDisplayOffline(existingID)
+        destroyingDisplayIDs.remove(existingID)
+        isTransitioning = false
+    }
+
+    /// Acquires a disconnect/soft-reconnect hold unconditionally under `withTransitionLock` so
+    /// no concurrent power change, toggle off, or yield can tear down Smart Dummy until the
+    /// WindowServer transaction settles (R3-4).
+    func acquireLastPhysicalDisconnectHold() async {
+        await withTransitionLock {
+            self.teardownGate.acquireHold()
+        }
+    }
+
     /// Pre-mounts the Smart Dummy before `PhysicalDisplayToggleService` disables the last active
     /// physical display so the user can never hit a blackout state. When this returns `true`, the
-    /// caller MUST pair it with `releaseLastPhysicalDisconnectHold()` once the disconnect completes.
+    /// caller MUST pair it with `releaseLastPhysicalDisconnectHold()` once the real commit finishes.
     func mountBeforeLastPhysicalDisconnect() async -> Bool {
         await withTransitionLock {
             let input = self.sampleCurrentInput()
             self.liveInput = input
-            guard self.smartConfig.isEnabled, input.isOnACPower else { return false }
 
             if let existing = self.activeDisplayObjects[self.smartConfig.id],
                CGDisplayIsOnline(existing.displayID) != 0 {
-                self.lastPhysicalDisconnectHoldCount += 1
+                self.teardownGate.acquireHold()
                 return true
             }
+
+            guard self.smartConfig.isEnabled, input.isOnACPower else { return false }
 
             self.clamshellGuard.sync(
                 disableClamshellSleep: self.smartConfig.clamshellGuardEnabled && input.isClamshellClosed,
@@ -357,14 +381,14 @@ final class VirtualDisplayService: ObservableObject, @unchecked Sendable {
             }
 
             if online {
-                self.lastPhysicalDisconnectHoldCount += 1
+                self.teardownGate.acquireHold()
                 self.phase = .activeMounted
                 return true
             }
 
             // Failure or timeout: clean up partial virtual display and reconcile assertions back
             // to the evaluated policy so no display-sleep assertion or 60s tickle timer leaks.
-            self.destroyActiveVirtualDisplay(reason: "PreMountFailed")
+            _ = self.destroyActiveVirtualDisplay(reason: "PreMountFailed")
             let refreshedInput = self.sampleCurrentInput()
             self.liveInput = refreshedInput
             let reconciled = SmartVirtualDisplayPolicy.evaluate(config: self.smartConfig, input: refreshedInput)
@@ -375,8 +399,7 @@ final class VirtualDisplayService: ObservableObject, @unchecked Sendable {
     }
 
     func releaseLastPhysicalDisconnectHold() {
-        lastPhysicalDisconnectHoldCount = max(0, lastPhysicalDisconnectHoldCount - 1)
-        if lastPhysicalDisconnectHoldCount == 0 {
+        if teardownGate.releaseHold() {
             evaluateNow(reason: "LastPhysicalDisconnectComplete")
         }
     }
@@ -436,12 +459,12 @@ final class VirtualDisplayService: ObservableObject, @unchecked Sendable {
     func destroy(configID: UUID) -> Bool {
         guard configID == smartConfig.id else { return false }
         let hadObject = activeDisplayObjects[configID] != nil
-        destroyActiveVirtualDisplay(reason: "ExplicitDestroy")
+        guard destroyActiveVirtualDisplay(reason: "ExplicitDestroy") else { return false }
         return hadObject
     }
 
     func destroyAll() {
-        destroyActiveVirtualDisplay(reason: "DestroyAll")
+        guard destroyActiveVirtualDisplay(reason: "DestroyAll") else { return }
         clamshellGuard.releaseSmartDummy()
     }
 
@@ -475,10 +498,25 @@ final class VirtualDisplayService: ObservableObject, @unchecked Sendable {
         }
     }
 
+    private func deferTeardownIfHeldLocked() -> Bool {
+        guard teardownGate.isHeld && isSmartDummyMounted else { return false }
+        _ = teardownGate.canDestroy()
+        if phase != .activeMounted { phase = .activeMounted }
+        return true
+    }
+
     private func evaluateLocked(reason: String) async {
         monitor.setFallbackPollingEnabled(smartConfig.isEnabled)
         let input = sampleCurrentInput()
         if liveInput != input { liveInput = input }
+        if smartConfig.isEnabled && input.powerSource == .unknown {
+            if unknownPowerResampleAttempts < 3 {
+                unknownPowerResampleAttempts += 1
+                scheduleEvaluation(reason: "UnknownPowerResample", delayMs: 500)
+            }
+        } else {
+            unknownPowerResampleAttempts = 0
+        }
         let decision = SmartVirtualDisplayPolicy.evaluate(config: smartConfig, input: input)
         let previousPhase = phase
         if phase != decision.phase { phase = decision.phase }
@@ -491,28 +529,32 @@ final class VirtualDisplayService: ObservableObject, @unchecked Sendable {
 
         switch decision.phase {
         case .disabled:
-            // Destroy virtual display BEFORE releasing Smart Dummy's lease (preserving Keep Awake).
-            destroyActiveVirtualDisplay(reason: "Disabled (\(reason))")
+            // R3-4: Defer teardown while a last-physical-display transaction hold is active.
+            if deferTeardownIfHeldLocked() { return }
+            _ = destroyActiveVirtualDisplay(reason: "Disabled (\(reason))")
             clamshellGuard.releaseSmartDummy()
             clearErrorIfNeeded()
 
         case .suspendedOnBattery:
-            // Release Smart Dummy's lease BEFORE/WITH destroy on AC->Battery suspend.
+            // Release Smart Dummy's sleep-disable lease immediately on battery, but defer
+            // virtual display teardown until any in-flight last-screen commit finishes (R3-4).
             clamshellGuard.releaseSmartDummy()
-            destroyActiveVirtualDisplay(reason: "SuspendedOnBattery (\(reason))")
+            if deferTeardownIfHeldLocked() { return }
+            _ = destroyActiveVirtualDisplay(reason: "SuspendedOnBattery (\(reason))")
             clearErrorIfNeeded()
 
         case .armedStandby:
-            if lastPhysicalDisconnectHoldCount > 0 && isSmartDummyMounted {
-                if phase != .activeMounted { phase = .activeMounted }
-                return
-            }
+            if deferTeardownIfHeldLocked() { return }
             // Destroy virtual display FIRST so yield teardown has zero extra latency.
-            destroyActiveVirtualDisplay(reason: "AutoYield (\(reason))")
+            _ = destroyActiveVirtualDisplay(reason: "AutoYield (\(reason))")
             clamshellGuard.apply(decision: decision, forceTickle: false)
             clearErrorIfNeeded()
 
         case .activeMounted:
+            if pendingGeometryRebuild, !teardownGate.isHeld,
+               let existingID = activeDisplayObjects[smartConfig.id]?.displayID {
+                await rebuildVirtualDisplayForConfigChangeLocked(existingID: existingID)
+            }
             await applyActiveMountedLocked(reason: reason, decision: decision, previousPhase: previousPhase)
         }
     }
@@ -533,7 +575,7 @@ final class VirtualDisplayService: ObservableObject, @unchecked Sendable {
            CGDisplayIsOnline(existing.displayID) == 0,
            (CFAbsoluteTimeGetCurrent() - mountedAt) > 5.0 {
             Self.log.notice("[\(reason, privacy: .public)] virtual display \(existing.displayID, privacy: .public) missing after grace period; remounting")
-            destroyActiveVirtualDisplay(reason: "StaleRemount")
+            _ = destroyActiveVirtualDisplay(reason: "StaleRemount")
         }
 
         if let existing = activeDisplayObjects[smartConfig.id] {
@@ -670,7 +712,7 @@ extension VirtualDisplayService {
 
         // Post-apply Auto-Yield re-check: if a physical display connected, lid opened, or AC was
         // removed while WindowServer was applying settings, drop the virtual display immediately.
-        if allowYieldDuringApply && lastPhysicalDisconnectHoldCount == 0 {
+        if allowYieldDuringApply && !teardownGate.isHeld {
             let postApplyInput = sampleCurrentInput()
             liveInput = postApplyInput
             let rechecked = SmartVirtualDisplayPolicy.evaluate(config: smartConfig, input: postApplyInput)
@@ -704,10 +746,19 @@ extension VirtualDisplayService {
         return .mounted
     }
 
-    private func destroyActiveVirtualDisplay(reason: String, keepDestroyingID: Bool = false) {
+    @discardableResult
+    private func destroyActiveVirtualDisplay(
+        reason: String,
+        keepDestroyingID: Bool = false,
+        allowDuringHold: Bool = false
+    ) -> Bool {
+        guard teardownGate.canDestroy(allowDuringHold: allowDuringHold) else {
+            Self.log.notice("Deferred Smart Dummy teardown (\(reason, privacy: .public)) while holdCount=\(self.teardownGate.holdCount, privacy: .public)")
+            return false
+        }
         guard !activeDisplayObjects.isEmpty else {
             activeConfigIDs.removeAll()
-            return
+            return true
         }
         cancelSettleTasks()
         mountGeneration &+= 1
@@ -732,6 +783,7 @@ extension VirtualDisplayService {
             }
         }
         Self.log.notice("Destroyed Smart Dummy displayID(s)=\(ids, privacy: .public) — \(reason, privacy: .public)")
+        return true
     }
 
     private func handleVirtualDisplayTerminated(configID: UUID, displayID: CGDirectDisplayID) {

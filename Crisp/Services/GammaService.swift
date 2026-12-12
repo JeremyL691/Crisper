@@ -15,6 +15,7 @@ final class GammaService: @unchecked Sendable {
     private var terminateObserver: NSObjectProtocol?
     private var profileObservers: [NSObjectProtocol] = []
     private let adjustmentsLock = NSLock()
+    private let fadeGuard = GammaFadeGuard()
 
     private init() {
         terminateObserver = NotificationCenter.default.addObserver(
@@ -22,6 +23,7 @@ final class GammaService: @unchecked Sendable {
             object: nil,
             queue: .main
         ) { [weak self] _ in
+            self?.cancelAllFadesOnMain()
             self?.adjustmentsLock.withLock { self?.activeAdjustments.removeAll() }
             CGDisplayRestoreColorSyncSettings()
         }
@@ -106,15 +108,24 @@ final class GammaService: @unchecked Sendable {
         }
     }
 
-    /// Drops the in-memory adjustment only: display IDs are reused, and a stale entry
-    /// would otherwise leak onto whatever display inherits the ID next. The UUID-keyed
-    /// persisted copy is untouched; reapplyIfNeeded restores it on reconnect.
+    /// Drops the in-memory adjustment AND cancels/removes any running fade animation (P2-4):
+    /// display IDs are reused, and a stale entry or in-flight fade would otherwise leak onto
+    /// whatever display inherits the ID next. The UUID-keyed persisted copy is untouched.
     func invalidate(for displayID: CGDirectDisplayID) {
+        fadeGuard.invalidate(displayID: displayID)
         _ = adjustmentsLock.withLock { activeAdjustments.removeValue(forKey: displayID) }
+        if Thread.isMainThread {
+            fades.removeValue(forKey: displayID)?.cancel()
+        } else {
+            DispatchQueue.main.async { [weak self] in
+                self?.fades.removeValue(forKey: displayID)?.cancel()
+            }
+        }
     }
 
     /// Restore all online displays to identity gamma (per-display, avoids global reset).
     func restoreColorSync() {
+        cancelAllFadesOnMain()
         adjustmentsLock.withLock { activeAdjustments.removeAll() }
         var displayCount: UInt32 = 0
         CGGetOnlineDisplayList(32, nil, &displayCount)
@@ -123,6 +134,24 @@ final class GammaService: @unchecked Sendable {
         for displayID in displays {
             resetSingleDisplay(displayID)
         }
+    }
+
+    private func cancelAllFadesOnMain() {
+        fadeGuard.invalidateAll()
+        if Thread.isMainThread {
+            fades.values.forEach { $0.cancel() }
+            fades.removeAll()
+        } else {
+            DispatchQueue.main.async { [weak self] in
+                self?.fades.values.forEach { $0.cancel() }
+                self?.fades.removeAll()
+            }
+        }
+    }
+
+    private static func liveUUID(for displayID: CGDirectDisplayID) -> String? {
+        guard let cf = CGDisplayCreateUUIDFromDisplayID(displayID) else { return nil }
+        return CFUUIDCreateString(nil, cf.takeRetainedValue()) as String
     }
 
     /// Puts the display back on a linear table, the vcgt of every factory profile. The
@@ -151,21 +180,34 @@ final class GammaService: @unchecked Sendable {
     @MainActor
     func set(_ adj: GammaAdjustment, for display: DisplayInfo, fade: TimeInterval = 0) {
         let displayID = display.displayID
+        let displayUUID = display.displayUUID
         let shown = adjustmentsLock.withLock { activeAdjustments[displayID] }
             .flatMap { $0.isPaused ? nil : $0 } ?? GammaAdjustment()
-        fades[displayID]?.cancel()
+        fadeGuard.invalidate(displayID: displayID)
+        fades.removeValue(forKey: displayID)?.cancel()
         if adj.isNeutral {
             clearSavedState(for: display)
         } else {
             saveState(adj, for: display)
         }
         if fade > 0, !adj.isPaused, shown != adj {
-            let animator = fades[displayID] ?? BrightnessAnimator()
+            let generation = fadeGuard.beginFade(displayID: displayID, uuid: displayUUID)
+            let animator = BrightnessAnimator()
             fades[displayID] = animator
             // 60 steps a second: a table write takes about 0.06 ms, so the main thread keeps up.
             animator.animate(from: 0, to: 1, steps: Int(fade * 60), duration: fade) { [weak self] fraction, isLast in
                 guard let self else { return }
+                guard self.fadeGuard.isValid(
+                    displayID: displayID,
+                    uuid: displayUUID,
+                    generation: generation,
+                    currentUUIDForDisplay: Self.liveUUID(for:)
+                ) else {
+                    self.fades.removeValue(forKey: displayID)?.cancel()
+                    return
+                }
                 if isLast {
+                    self.fades.removeValue(forKey: displayID)
                     self.show(adj, on: displayID)
                 } else {
                     self.apply(shown.interpolated(to: adj, fraction: fraction), for: displayID)

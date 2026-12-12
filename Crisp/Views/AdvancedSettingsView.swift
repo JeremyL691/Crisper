@@ -14,6 +14,7 @@ struct AdvancedGeneralTab: View {
     @EnvironmentObject var displayManager: DisplayManager
     @State private var cliInstalled = CrispctlInstaller.isInstalled
     @State private var cliInstallError: String?
+    @State private var cliBusy = false
 
     private var physicalDisplays: [DisplayInfo] {
         displayManager.displays.filter { !VirtualDisplayService.shared.isVirtualDisplay($0.displayID) }
@@ -125,10 +126,18 @@ struct AdvancedGeneralTab: View {
                     CenteredToggle(title: "Command Line Tool", detail: Text("Links crisperctl into /usr/local/bin"), isOn: Binding(
                         get: { cliInstalled },
                         set: { newValue in
-                            cliInstallError = newValue ? CrispctlInstaller.install() : CrispctlInstaller.uninstall()
-                            cliInstalled = CrispctlInstaller.isInstalled
+                            guard !cliBusy else { return }
+                            cliBusy = true
+                            cliInstallError = nil
+                            Task { @MainActor in
+                                let err = newValue ? await CrispctlInstaller.install() : await CrispctlInstaller.uninstall()
+                                cliInstallError = err
+                                cliInstalled = CrispctlInstaller.isInstalled
+                                cliBusy = false
+                            }
                         }
                     ))
+                    .disabled(cliBusy)
                     if let cliInstallError {
                         Text(cliInstallError).font(.caption).foregroundStyle(.red)
                     }

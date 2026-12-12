@@ -14,6 +14,12 @@
 
 #import <Foundation/Foundation.h>
 #import <CoreGraphics/CoreGraphics.h>
+#import <IOKit/pwr_mgt/IOPM.h>
+
+// Exported directly from macOS SDK <IOKit/pwr_mgt/IOPM.h> (0xE0034100) so Swift never hand-codes it.
+static inline uint32_t CrispIOPMMessageClamshellStateChange(void) {
+    return (uint32_t)kIOPMMessageClamshellStateChange;
+}
 
 // MARK: - CGVirtualDisplay Private API (macOS 14+)
 

@@ -8,10 +8,19 @@ final class DDCOperationQueuePool: @unchecked Sendable {
     /// only under the pool's lock.
     private final class Hold: @unchecked Sendable {
         let gate = DispatchSemaphore(value: 0)
-        let timeout: TimeInterval
+        /// Optional safety cap for parked queues; `nil` waits indefinitely until explicit release (R4-7).
+        let timeout: TimeInterval?
         var parked = 0
 
-        init(timeout: TimeInterval) { self.timeout = timeout }
+        init(timeout: TimeInterval?) { self.timeout = timeout }
+
+        func waitOnGate() {
+            if let timeout {
+                _ = gate.wait(timeout: .now() + timeout)
+            } else {
+                gate.wait()
+            }
+        }
     }
 
     private let lock = NSLock()
@@ -30,14 +39,14 @@ final class DDCOperationQueuePool: @unchecked Sendable {
             label: "com.crisp.ddc.\(displayID)",
             qos: .userInitiated
         )
-        queues[displayID] = queue
-        // A display that gets its first operation during a hold is held too.
-        let holds = activeHolds
-        for hold in holds { hold.parked += 1 }
-        lock.unlock()
-        for hold in holds {
-            queue.async { _ = hold.gate.wait(timeout: .now() + hold.timeout) }
+        // R5-6: Enqueue all active hold barriers onto the newly created serial queue INSIDE the
+        // lock BEFORE publishing `queues[displayID]`, preventing hotplug callers from racing ahead.
+        for hold in activeHolds {
+            hold.parked += 1
+            queue.async { hold.waitOnGate() }
         }
+        queues[displayID] = queue
+        lock.unlock()
         return queue
     }
 
@@ -45,7 +54,11 @@ final class DDCOperationQueuePool: @unchecked Sendable {
     /// runs; `onIdle` fires once queued work drains, so the caller knows I2C is free.
     /// Each queue gives up after `timeout` so a lost release cannot wedge DDC.
     func hold(timeout: TimeInterval, onIdle: @escaping () -> Void) -> @Sendable () -> Void {
-        let hold = Hold(timeout: timeout)
+        hold(safetyTimeout: timeout, onIdle: onIdle)
+    }
+
+    private func hold(safetyTimeout: TimeInterval?, onIdle: @escaping () -> Void) -> @Sendable () -> Void {
+        let hold = Hold(timeout: safetyTimeout)
         lock.lock()
         activeHolds.append(hold)
         let existing = Array(queues.values)
@@ -57,7 +70,7 @@ final class DDCOperationQueuePool: @unchecked Sendable {
             idle.enter()
             queue.async {
                 idle.leave()
-                _ = hold.gate.wait(timeout: .now() + timeout)
+                hold.waitOnGate()
             }
         }
         idle.notify(queue: DispatchQueue.global(qos: .userInitiated), execute: onIdle)
@@ -71,5 +84,20 @@ final class DDCOperationQueuePool: @unchecked Sendable {
             self.lock.unlock()
             for _ in 0..<parked { hold.gate.signal() }
         }
+    }
+
+    /// R4-7: Separates lock acquisition timeout (`acquireTimeout`) from hold lifetime.
+    /// Waits at most `acquireTimeout` for existing DDC work to drain; once acquired, queues stay
+    /// paused indefinitely until the returned release closure is explicitly invoked (never expiring
+    /// at `acquireTimeout`). If acquisition times out, immediately releases and returns `nil`.
+    func holdSync(acquireTimeout: TimeInterval) -> (@Sendable () -> Void)? {
+        let clampedAcquire = max(0.05, acquireTimeout)
+        let idle = DispatchSemaphore(value: 0)
+        let release = hold(safetyTimeout: nil) { idle.signal() }
+        if idle.wait(timeout: .now() + clampedAcquire) == .success {
+            return release
+        }
+        release()
+        return nil
     }
 }

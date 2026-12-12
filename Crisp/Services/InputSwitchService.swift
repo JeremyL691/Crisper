@@ -133,6 +133,7 @@ final class InputSwitchService: ObservableObject {
             return .failure(.writeFailed)
         }
         let toggle = PhysicalDisplayToggleService.shared
+        toggle.clearPendingInputRestore(uuid: uuid)
         guard toggle.isSupported, !toggle.wouldLeaveNoActiveDisplay(displayID) else {
             Self.log.notice("display \(displayID, privacy: .public) switched to input \(value, privacy: .public), kept connected")
             return .success(false)

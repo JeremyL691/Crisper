@@ -72,10 +72,26 @@ struct SmartVirtualDisplayConfig: Codable, Equatable, Sendable {
 }
 
 struct SmartVirtualDisplayInput: Equatable, Sendable {
-    let isOnACPower: Bool
+    let powerSource: PowerSourceState
     let isClamshellClosed: Bool
     let activePhysicalExternalCount: Int
     let activeBuiltinCount: Int
+
+    var isOnACPower: Bool {
+        powerSource == .ac
+    }
+
+    init(
+        powerSource: PowerSourceState,
+        isClamshellClosed: Bool = false,
+        activePhysicalExternalCount: Int = 0,
+        activeBuiltinCount: Int = 0
+    ) {
+        self.powerSource = powerSource
+        self.isClamshellClosed = isClamshellClosed
+        self.activePhysicalExternalCount = activePhysicalExternalCount
+        self.activeBuiltinCount = activeBuiltinCount
+    }
 
     init(
         isOnACPower: Bool = false,
@@ -83,7 +99,7 @@ struct SmartVirtualDisplayInput: Equatable, Sendable {
         activePhysicalExternalCount: Int = 0,
         activeBuiltinCount: Int = 0
     ) {
-        self.isOnACPower = isOnACPower
+        self.powerSource = isOnACPower ? .ac : .battery
         self.isClamshellClosed = isClamshellClosed
         self.activePhysicalExternalCount = activePhysicalExternalCount
         self.activeBuiltinCount = activeBuiltinCount
@@ -143,7 +159,7 @@ enum SmartVirtualDisplayPolicy {
             )
         }
 
-        guard input.isOnACPower else {
+        guard input.powerSource == .ac else {
             return SmartVirtualDisplayDecision(
                 phase: .suspendedOnBattery,
                 shouldMountVirtualDisplay: false,
@@ -174,5 +190,41 @@ enum SmartVirtualDisplayPolicy {
             shouldHoldSystemSleepAssertion: config.clamshellGuardEnabled,
             shouldHoldDisplaySleepAssertion: config.clamshellGuardEnabled
         )
+    }
+}
+
+/// Ref-counted hold gate preventing ANY non-shutdown Smart Dummy teardown (battery unplug,
+/// manual toggle off, armedStandby auto-yield, geometry rebuild, or explicit destroy) while a
+/// last-physical-display disconnect or soft-reconnect commit is still in flight (R3-4).
+struct SmartDummyTeardownGate: Equatable, Sendable {
+    private(set) var holdCount: Int = 0
+    private(set) var deferredTeardownPending: Bool = false
+
+    var isHeld: Bool { holdCount > 0 }
+
+    mutating func acquireHold() {
+        holdCount += 1
+    }
+
+    /// Decrements `holdCount` and returns `true` when it reaches zero so the caller can trigger
+    /// an immediate `evaluateNow` pass to apply any deferred teardown or geometry update.
+    @discardableResult
+    mutating func releaseHold() -> Bool {
+        holdCount = max(0, holdCount - 1)
+        if holdCount == 0 {
+            deferredTeardownPending = false
+            return true
+        }
+        return false
+    }
+
+    /// Returns `true` when teardown may proceed right now; otherwise records a deferred teardown
+    /// and returns `false` while `holdCount > 0`. Only app shutdown may pass `allowDuringHold: true`.
+    mutating func canDestroy(allowDuringHold: Bool = false) -> Bool {
+        if allowDuringHold || holdCount == 0 {
+            return true
+        }
+        deferredTeardownPending = true
+        return false
     }
 }

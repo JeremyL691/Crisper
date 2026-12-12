@@ -17,7 +17,7 @@ final class MenuPanel: NSPanel {
 @MainActor
 class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     static let log = Logger(subsystem: "com.crisper.app", category: "app")
-    private var wakeObservers: [NSObjectProtocol] = []
+    var wakeObservers: [NSObjectProtocol] = []
     /// Coalesces the wake chain: a full system wake posts didWake and
     /// screensDidWake both, and one pass covers both.
     private var wakeTask: Task<Void, Never>?
@@ -42,7 +42,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let _defaultsMigrated = AppDelegate.migrateLegacyDefaultsNamespace()
 
     let displayManager = DisplayManager()
-    private lazy var controlServer = CrispControlServer(displayManager: displayManager)
+    lazy var controlServer = CrispControlServer(displayManager: displayManager)
     private lazy var advancedSettings = AdvancedSettingsWindowController(displayManager: displayManager)
     private var statusItem: NSStatusItem?
     /// Whether the OSD banner is asking for the menu bar item to be lit. The
@@ -54,7 +54,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var lastStatusLayoutKey: StatusItemLayoutKey?
     private var lastStatusItemLength: CGFloat?
     private var statusBarMetricView: StatusBarMetricView?
-    private var signalSources: [DispatchSourceSignal] = []
+    var signalSources: [DispatchSourceSignal] = []
+    var isEvaluatingTermination = false
     private var panel: MenuPanel?
     /// Pure state machine governing open/close visibility, fade-completion
     /// generation checks, and sleep/display-reconfig surface renewal. Closed
@@ -239,8 +240,12 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             signal(sig, SIG_IGN)
             let source = DispatchSource.makeSignalSource(signal: sig, queue: .main)
             source.setEventHandler {
-                MainActor.assumeIsolated {
-                    NSApp.terminate(nil)
+                // R7-2: Exit the DispatchQueue.main callback first, then invoke `NSApp.terminate`
+                // from the main CFRunLoop so `.terminateLater` modal waiting never starves main queue tasks.
+                AppShouldTerminateCoordinator.scheduleTerminationOnMainRunLoop {
+                    MainActor.assumeIsolated {
+                        NSApp.terminate(nil)
+                    }
                 }
             }
             source.resume()
@@ -270,31 +275,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             if display.isBuiltin || autoBrightnessOn { continue }
             Task { await BrightnessService.shared.refreshBrightness(for: display) }
         }
-    }
-
-    func applicationWillTerminate(_ notification: Notification) {
-        signalSources.forEach { $0.cancel() }
-        signalSources.removeAll()
-        controlServer.stop()
-        for obs in wakeObservers {
-            NSWorkspace.shared.notificationCenter.removeObserver(obs)
-        }
-        BrightnessKeyService.shared.stop()
-        CleaningModeService.shared.stopAll()
-        SystemMonitorService.shared.shutdown()
-        // Drop EDR overlays and restore SDR on externals Crisp switched to HDR,
-        // so no monitor is left bright with no boost and no DDC control.
-        BrightnessBoostService.shared.prepareForTermination()
-        // GammaService already handles CGDisplayRestoreColorSyncSettings via willTerminateNotification observer.
-        // Unmirror before the virtual displays die, so no panel is left showing
-        // a mirror of a display that just vanished.
-        MirroredModeService.shared.teardownAll()
-        KeepAwakeService.shared.shutdown()
-        // Ensure at least one physical display is online before Smart Dummy tears down,
-        // preventing a persistent zero-display blackout after quit.
-        PhysicalDisplayToggleService.shared.restoreAtLeastOnePhysicalDisplaySync()
-        VirtualDisplayService.shared.shutdown()
-        ClamshellGuardService.shared.shutdown()
     }
 
     // MARK: - Startup behavior

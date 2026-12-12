@@ -10,7 +10,15 @@ final class CrispctlInstallCommandTests: XCTestCase {
 
     override func setUpWithError() throws {
         try super.setUpWithError()
-        let tempRoot = FileManager.default.temporaryDirectory.resolvingSymlinksInPath()
+        let rawTempPath = FileManager.default.temporaryDirectory.path
+        let realTempPath: String
+        if let resolved = Darwin.realpath(rawTempPath, nil) {
+            realTempPath = String(cString: resolved)
+            free(resolved)
+        } else {
+            realTempPath = FileManager.default.temporaryDirectory.resolvingSymlinksInPath().path
+        }
+        let tempRoot = URL(fileURLWithPath: realTempPath, isDirectory: true)
         root = tempRoot.appendingPathComponent("crisperctl-install-\(UUID().uuidString)")
         localDir = root.appendingPathComponent("local")
         binDir = localDir.appendingPathComponent("bin")
@@ -26,9 +34,13 @@ final class CrispctlInstallCommandTests: XCTestCase {
         try super.tearDownWithError()
     }
 
+    private var testAllowedUIDs: [uid_t] { [0, geteuid()] }
+
     func testCleanInstallCreatesExactSymlinkWithoutTrailingSlash() throws {
         let target = try XCTUnwrap(CrispctlInstallCommand.validatedBundledPath(bundledBinary.path))
-        let script = try XCTUnwrap(CrispctlInstallCommand.installScript(targetPath: target, binDirectory: binDir.path))
+        let script = try XCTUnwrap(CrispctlInstallCommand.installScript(
+            targetPath: target, binDirectory: binDir.path, allowedOwnerUIDs: testAllowedUIDs
+        ))
         XCTAssertFalse(script.contains("\(binDir.path)/'"))
 
         XCTAssertEqual(try runShell(script), 0)
@@ -41,7 +53,9 @@ final class CrispctlInstallCommandTests: XCTestCase {
         try original.write(to: linkURL)
 
         let target = try XCTUnwrap(CrispctlInstallCommand.validatedBundledPath(bundledBinary.path))
-        let script = try XCTUnwrap(CrispctlInstallCommand.installScript(targetPath: target, binDirectory: binDir.path))
+        let script = try XCTUnwrap(CrispctlInstallCommand.installScript(
+            targetPath: target, binDirectory: binDir.path, allowedOwnerUIDs: testAllowedUIDs
+        ))
         XCTAssertEqual(CrispctlInstallCommand.inspectLink(at: linkURL.path), .blocked)
         XCTAssertNotEqual(try runShell(script), 0)
         XCTAssertEqual(try Data(contentsOf: linkURL), original)
@@ -51,7 +65,9 @@ final class CrispctlInstallCommandTests: XCTestCase {
         try FileManager.default.createDirectory(at: linkURL, withIntermediateDirectories: true)
 
         let target = try XCTUnwrap(CrispctlInstallCommand.validatedBundledPath(bundledBinary.path))
-        let script = try XCTUnwrap(CrispctlInstallCommand.installScript(targetPath: target, binDirectory: binDir.path))
+        let script = try XCTUnwrap(CrispctlInstallCommand.installScript(
+            targetPath: target, binDirectory: binDir.path, allowedOwnerUIDs: testAllowedUIDs
+        ))
         XCTAssertEqual(CrispctlInstallCommand.inspectLink(at: linkURL.path), .blocked)
         XCTAssertNotEqual(try runShell(script), 0)
         XCTAssertFalse(FileManager.default.fileExists(atPath: linkURL.appendingPathComponent("crisperctl").path))
@@ -65,7 +81,9 @@ final class CrispctlInstallCommandTests: XCTestCase {
         // Foreign live symlink
         try FileManager.default.createSymbolicLink(atPath: linkURL.path, withDestinationPath: foreignFile.path)
         let target = try XCTUnwrap(CrispctlInstallCommand.validatedBundledPath(bundledBinary.path))
-        let script = try XCTUnwrap(CrispctlInstallCommand.installScript(targetPath: target, binDirectory: binDir.path))
+        let script = try XCTUnwrap(CrispctlInstallCommand.installScript(
+            targetPath: target, binDirectory: binDir.path, allowedOwnerUIDs: testAllowedUIDs
+        ))
         XCTAssertEqual(CrispctlInstallCommand.inspectLink(at: linkURL.path), .blocked)
         XCTAssertNotEqual(try runShell(script), 0)
         XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: linkURL.path), foreignFile.path)
@@ -82,7 +100,9 @@ final class CrispctlInstallCommandTests: XCTestCase {
     func testInstallReplacesMovedAppDanglingCrisperAndCrispSymlinks() throws {
         try FileManager.default.createDirectory(at: binDir, withIntermediateDirectories: true)
         let target = try XCTUnwrap(CrispctlInstallCommand.validatedBundledPath(bundledBinary.path))
-        let script = try XCTUnwrap(CrispctlInstallCommand.installScript(targetPath: target, binDirectory: binDir.path))
+        let script = try XCTUnwrap(CrispctlInstallCommand.installScript(
+            targetPath: target, binDirectory: binDir.path, allowedOwnerUIDs: testAllowedUIDs
+        ))
 
         for oldApp in ["Crisper.app", "Crisp.app"] {
             if FileManager.default.fileExists(atPath: linkURL.path) || isSymlink(linkURL.path) {
@@ -113,9 +133,14 @@ final class CrispctlInstallCommandTests: XCTestCase {
 
         // Case 1: parentParent (/usr/local equivalent) is a symlink
         try FileManager.default.createSymbolicLink(atPath: localDir.path, withDestinationPath: decoy.path)
-        let install = try XCTUnwrap(CrispctlInstallCommand.installScript(targetPath: target, binDirectory: binDir.path))
+        let install = try XCTUnwrap(CrispctlInstallCommand.installScript(
+            targetPath: target, binDirectory: binDir.path, allowedOwnerUIDs: testAllowedUIDs
+        ))
         let uninstall = try XCTUnwrap(CrispctlInstallCommand.uninstallScript(
-            resolvedTargetPath: target, bundledPath: bundledBinary.path, binDirectory: binDir.path
+            resolvedTargetPath: target,
+            bundledPath: bundledBinary.path,
+            binDirectory: binDir.path,
+            allowedOwnerUIDs: testAllowedUIDs
         ))
         XCTAssertEqual(CrispctlInstallCommand.inspectLink(at: linkURL.path), .blocked)
         XCTAssertNotEqual(try runShell(install), 0)
@@ -140,9 +165,14 @@ final class CrispctlInstallCommandTests: XCTestCase {
 
     func testUninstallVerifiesTargetAndUsesUnlinkOnlyOnMatchingSymlink() throws {
         let target = try XCTUnwrap(CrispctlInstallCommand.validatedBundledPath(bundledBinary.path))
-        let install = try XCTUnwrap(CrispctlInstallCommand.installScript(targetPath: target, binDirectory: binDir.path))
+        let install = try XCTUnwrap(CrispctlInstallCommand.installScript(
+            targetPath: target, binDirectory: binDir.path, allowedOwnerUIDs: testAllowedUIDs
+        ))
         let uninstall = try XCTUnwrap(CrispctlInstallCommand.uninstallScript(
-            resolvedTargetPath: target, bundledPath: bundledBinary.path, binDirectory: binDir.path
+            resolvedTargetPath: target,
+            bundledPath: bundledBinary.path,
+            binDirectory: binDir.path,
+            allowedOwnerUIDs: testAllowedUIDs
         ))
         XCTAssertTrue(uninstall.contains("/bin/unlink"))
         XCTAssertFalse(uninstall.contains("/bin/rm"))
@@ -164,6 +194,57 @@ final class CrispctlInstallCommandTests: XCTestCase {
         try Data("file".utf8).write(to: linkURL)
         XCTAssertNotEqual(try runShell(uninstall), 0)
         XCTAssertTrue(FileManager.default.fileExists(atPath: linkURL.path))
+    }
+
+    func testPrivilegedScriptsEnforceRootOwnershipAndRejectGroupOrWorldWritableParents() throws {
+        let target = try XCTUnwrap(CrispctlInstallCommand.validatedBundledPath(bundledBinary.path))
+        try FileManager.default.createDirectory(at: binDir, withIntermediateDirectories: true)
+        XCTAssertEqual(Darwin.chmod(localDir.path, 0o755), 0)
+        XCTAssertEqual(Darwin.chmod(binDir.path, 0o755), 0)
+
+        // Default production scripts strictly require root (uid 0) on every ancestor;
+        // a non-root user-owned directory MUST be refused by both preflight and shell script.
+        if geteuid() != 0 {
+            XCTAssertFalse(CrispctlInstallCommand.hasSafePrivilegedParents(forBinDirectory: binDir.path))
+            let rootOnlyInstall = try XCTUnwrap(
+                CrispctlInstallCommand.installScript(targetPath: target, binDirectory: binDir.path)
+            )
+            XCTAssertNotEqual(try runShell(rootOnlyInstall), 0)
+            XCTAssertFalse(isSymlink(linkURL.path))
+        }
+
+        // Even when UID is allowed, group-writable (0o775) or world-writable (0o757) parents are rejected.
+        XCTAssertTrue(CrispctlInstallCommand.hasSafePrivilegedParents(
+            forBinDirectory: binDir.path, allowedOwnerUIDs: Set(testAllowedUIDs)
+        ))
+        let install = try XCTUnwrap(CrispctlInstallCommand.installScript(
+            targetPath: target, binDirectory: binDir.path, allowedOwnerUIDs: testAllowedUIDs
+        ))
+        let uninstall = try XCTUnwrap(CrispctlInstallCommand.uninstallScript(
+            resolvedTargetPath: target,
+            bundledPath: bundledBinary.path,
+            binDirectory: binDir.path,
+            allowedOwnerUIDs: testAllowedUIDs
+        ))
+
+        for unsafeMode in [mode_t(0o775), mode_t(0o757)] {
+            XCTAssertEqual(Darwin.chmod(localDir.path, unsafeMode), 0)
+            XCTAssertFalse(CrispctlInstallCommand.hasSafePrivilegedParents(
+                forBinDirectory: binDir.path, allowedOwnerUIDs: Set(testAllowedUIDs)
+            ))
+            XCTAssertNotEqual(try runShell(install), 0)
+            XCTAssertFalse(isSymlink(linkURL.path))
+            XCTAssertEqual(Darwin.chmod(localDir.path, 0o755), 0)
+        }
+
+        // Install cleanly, then verify uninstall refuses if binDir becomes group-writable.
+        XCTAssertEqual(try runShell(install), 0)
+        XCTAssertEqual(Darwin.chmod(binDir.path, 0o775), 0)
+        XCTAssertNotEqual(try runShell(uninstall), 0)
+        XCTAssertTrue(isSymlink(linkURL.path))
+        XCTAssertEqual(Darwin.chmod(binDir.path, 0o755), 0)
+        XCTAssertEqual(try runShell(uninstall), 0)
+        XCTAssertFalse(isSymlink(linkURL.path))
     }
 
     func testValidationRejectsControlCharactersAndWorldWritableBundleHierarchy() throws {

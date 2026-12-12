@@ -24,7 +24,7 @@ enum CrispctlInstaller {
     }
 
     @discardableResult
-    static func install() -> String? {
+    static func install() async -> String? {
         guard let safeTarget = validatedBundledPath() else {
             log.error("crisperctl install refused: bundled binary path failed safety checks")
             return String(localized: "The bundled command line tool is unavailable.")
@@ -47,11 +47,15 @@ enum CrispctlInstaller {
             }
         }
 
+        guard CrispctlInstallCommand.hasSafePrivilegedParents() else {
+            log.error("crisperctl privileged install refused: /usr/local/bin parent directory failed root-only safety checks")
+            return String(localized: "Something already exists at /usr/local/bin/crisperctl.")
+        }
         guard let command = CrispctlInstallCommand.installScript(targetPath: safeTarget) else {
             log.error("crisperctl install refused: could not build install command")
             return String(localized: "The bundled command line tool is unavailable.")
         }
-        if let error = HiDPIService.shared.executePrivilegedCommand(command) {
+        if let error = await HiDPIService.shared.executePrivilegedCommand(command) {
             log.error("crisperctl install failed: \(error, privacy: .public)")
             return error
         }
@@ -59,19 +63,23 @@ enum CrispctlInstaller {
     }
 
     @discardableResult
-    static func uninstall() -> String? {
+    static func uninstall() async -> String? {
         guard isInstalled, let resolved = validatedBundledPath() else { return nil }
         guard CrispctlInstallCommand.hasSafeParents(forLinkPath: linkPath) else {
             return String(localized: "Something already exists at /usr/local/bin/crisperctl.")
         }
         if unlink(linkPath) == 0 { return nil }
+        guard CrispctlInstallCommand.hasSafePrivilegedParents() else {
+            log.error("crisperctl privileged uninstall refused: /usr/local/bin parent directory failed root-only safety checks")
+            return String(localized: "Something already exists at /usr/local/bin/crisperctl.")
+        }
         guard let command = CrispctlInstallCommand.uninstallScript(
             resolvedTargetPath: resolved,
             bundledPath: bundledPath
         ) else {
             return String(localized: "The bundled command line tool is unavailable.")
         }
-        if let error = HiDPIService.shared.executePrivilegedCommand(command) {
+        if let error = await HiDPIService.shared.executePrivilegedCommand(command) {
             log.error("crisperctl uninstall failed: \(error, privacy: .public)")
             return error
         }

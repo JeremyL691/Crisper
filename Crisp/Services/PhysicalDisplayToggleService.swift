@@ -2,7 +2,7 @@ import AppKit
 import CoreGraphics
 import ColorSync
 import IOKit
-import os.log
+import os
 
 /// Disconnects / reconnects REAL (physical) displays via the private SkyLight API
 /// `SLSConfigureDisplayEnabled`, the way BetterDisplay's "Disconnect Display" works.
@@ -14,12 +14,12 @@ import os.log
 final class PhysicalDisplayToggleService: ObservableObject {
     static let shared = PhysicalDisplayToggleService()
     private init() {
-        loadDesired()
+        loadReconnectSnapshot()
         loadParked()
         observeSleepAndWake()
     }
 
-    private var wakeObservers: [NSObjectProtocol] = []
+    var wakeObservers: [NSObjectProtocol] = []
 
     /// Set by DisplayManager at launch. The restore below needs a DisplayInfo to read and put
     /// back a display's HDR switch, and this service otherwise works from CGDirectDisplayIDs.
@@ -57,6 +57,7 @@ final class PhysicalDisplayToggleService: ObservableObject {
         case configurationFailed(CGError)
         case displayNotFound
         case inputRestoreFailed
+        case persistenceFailed
         /// The 10s wrapper only stops waiting; it can't cancel CGCompleteDisplayConfiguration,
         /// so this is not proof the change didn't take.
         case timedOut
@@ -73,8 +74,10 @@ final class PhysicalDisplayToggleService: ObservableObject {
                 return String(localized: "Display not found.")
             case .inputRestoreFailed:
                 return String(localized: "Could not switch the display back to its Mac input. Try reconnecting again.")
+            case .persistenceFailed:
+                return String(localized: "Could not save display connection state. Try reconnecting again.")
             case .timedOut:
-                return String(localized: "Display configuration timed out.")
+                return String(localized: "Display configuration timed out; result is unknown. Check display status before retrying.")
             }
         }
     }
@@ -83,27 +86,44 @@ final class PhysicalDisplayToggleService: ObservableObject {
 
     /// Displays the user has disconnected and can reconnect. Persisted (by UUID) so wake and
     /// relaunch can restore the intended state.
-    @Published private(set) var disconnected: [DisconnectedDisplay] = []
+    @Published var disconnected: [DisconnectedDisplay] = []
+    /// Displays that are already back online in macOS, whose DDC switch back to the Mac input
+    /// failed and remains retryable from the UI or `crisperctl display connect` (P1-6 / R2-5).
+    @Published var pendingInputRestores: [PhysicalDisplayReconnectPolicy.PendingInputRestore] = []
+    /// UUIDs whose DDC return-input write is actively in flight (R2-5).
+    var inputRestoreInFlight: Set<String> = []
+    /// Active input-restore tasks so concurrent `display connect` callers await completion
+    /// rather than misreporting success while the DDC switch is still running (R2-5).
+    var inputRestoreTasks: [String: Task<Bool, Never>] = [:]
 
-    private let desiredKey = "crisp.PhysicalDisconnectedUUIDs"
+    let persistenceStore = PhysicalDisplayReconnectPolicy.PersistenceStore()
     /// Dead-man markers for displays softReconnect is (or was, if the app died) mid-toggle on.
     /// A list: two displays can blink at once. See softReconnect / recoverStrandedSoftReconnect.
     private let softReconnectPendingKey = "crisp.PhysicalDisplayToggleService.softReconnectPending"
     /// Displays whose softReconnect is mid-blink right now, so recovery and the disabled-display
     /// sweep don't re-enable one out from under its own retry loop.
-    private var softReconnectInFlight: Set<String> = []
+    var softReconnectInFlight: Set<String> = []
     /// UUIDs mid-reconnect right now. reconcile() must not read `disconnected` for these: a
     /// reconfig callback firing before setEnabled(true) returns would see the record still in
     /// place and switch the display straight back off.
     private var reconnectInFlight: Set<String> = []
+    /// Thread-safe count of active disconnect / soft-reconnect disable WindowServer commits (R4-4 / R5-4).
+    /// Decremented synchronously inside `CGHelpers.runWithTimeout`'s inner `defer` with zero MainActor hop.
+    private nonisolated let activeDisconnectCounter = OSAllocatedUnfairLock(initialState: 0)
+    var activeDisconnectTransactionCount: Int {
+        activeDisconnectCounter.withLock { $0 }
+    }
+    /// Reversible pre-quit barrier preventing new physical disconnects / blinks during termination (R5-4).
+    var isDisconnectingPausedForTermination: Bool = false
+
     /// UUIDs whose disable or enable timed out and may still land (#33 had WindowServer hold
     /// a commit for 29.5 s). reconcile() leaves them alone until enumeration settles it, so
     /// it does not send a second change into the pending one.
-    private var awaitingLateCommit: Set<String> = []
+    var awaitingLateCommit: Set<String> = []
 
     private typealias PendingSoftReconnect = PhysicalDisplayReconnectPolicy.PendingSoftReconnect
 
-    private func pendingSoftReconnects() -> [PendingSoftReconnect] {
+    func pendingSoftReconnects() -> [PhysicalDisplayReconnectPolicy.PendingSoftReconnect] {
         PhysicalDisplayReconnectPolicy.decodePendingSoftReconnects(
             data: UserDefaults.standard.data(forKey: softReconnectPendingKey),
             legacyUUIDs: UserDefaults.standard.stringArray(forKey: softReconnectPendingKey)
@@ -124,7 +144,7 @@ final class PhysicalDisplayToggleService: ObservableObject {
         savePendingSoftReconnects(pending)
     }
 
-    private func removePendingSoftReconnect(_ displayUUID: String) {
+    func removePendingSoftReconnect(_ displayUUID: String) {
         savePendingSoftReconnects(pendingSoftReconnects().filter { $0.uuid != displayUUID })
     }
 
@@ -132,7 +152,7 @@ final class PhysicalDisplayToggleService: ObservableObject {
 
     /// Every step here logs: issue #33 (a whole-machine freeze on reconnect) had only
     /// WindowServer's side of the story. See docs/display-notes.md (PhysicalDisplayToggleService).
-    private nonisolated static let log = Logger(subsystem: "com.crisp.app", category: "display")
+    nonisolated static let log = Logger(subsystem: "com.crisp.app", category: "display")
 
     /// Matches DDCService's threshold so slow operations read the same across categories.
     private nonisolated static let slowOpThresholdMs = 500.0
@@ -158,15 +178,35 @@ final class PhysicalDisplayToggleService: ObservableObject {
         disconnected.contains { $0.uuid == uuid }
     }
 
-    private static let headlessFallbackVendor: UInt32 = 0x756E_6B6E  // 'unkn'
-    private static let headlessFallbackModel: UInt32 = 0x7669_7274   // 'virt'
+    func hasPendingInputRestore(uuid: String) -> Bool {
+        pendingInputRestores.contains { $0.uuid == uuid }
+    }
 
-    /// Online physical displays (including hardware-mirrored targets), excluding Crisper virtual
+    func hasIncompleteInputRestore(uuid: String) -> Bool {
+        PhysicalDisplayReconnectPolicy.hasIncompleteInputRestore(
+            uuid: uuid,
+            pendingInputRestores: pendingInputRestores,
+            inFlightInputRestores: inputRestoreInFlight
+        )
+    }
+
+    func clearPendingInputRestore(uuid: String) {
+        guard hasPendingInputRestore(uuid: uuid) else { return }
+        var nextPending = pendingInputRestores
+        PhysicalDisplayReconnectPolicy.clearPendingInputRestore(uuid: uuid, in: &nextPending)
+        pendingInputRestores = nextPending
+        savePendingInputRestores(nextPending)
+    }
+
+    nonisolated static let headlessFallbackVendor: UInt32 = 0x756E_6B6E  // 'unkn'
+    nonisolated static let headlessFallbackModel: UInt32 = 0x7669_7274   // 'virt'
+
+    /// Online physical display IDs (including hardware-mirrored targets), excluding Crisper virtual
     /// displays, soft-disconnected records, macOS `'unkn'/'virt'` fallback, and `0/0` stubs.
-    func onlinePhysicalDisplayCount() -> Int {
+    private func onlinePhysicalDisplayIDs() -> Set<CGDirectDisplayID> {
         let virtual = VirtualDisplayService.shared
         let softDisconnectedUUIDs = Set(disconnected.map(\.uuid))
-        var count = 0
+        var result: Set<CGDirectDisplayID> = []
         for id in onlineDisplayIDs() {
             if virtual.isVirtualDisplay(id) { continue }
             if !softDisconnectedUUIDs.isEmpty, softDisconnectedUUIDs.contains(uuid(for: id)) {
@@ -178,9 +218,15 @@ final class PhysicalDisplayToggleService: ObservableObject {
                 if vendor == Self.headlessFallbackVendor && model == Self.headlessFallbackModel { continue }
                 if vendor == 0 && model == 0 { continue }
             }
-            count += 1
+            result.insert(id)
         }
-        return count
+        return result
+    }
+
+    /// Online physical displays (including hardware-mirrored targets), excluding Crisper virtual
+    /// displays, soft-disconnected records, macOS `'unkn'/'virt'` fallback, and `0/0` stubs.
+    func onlinePhysicalDisplayCount() -> Int {
+        onlinePhysicalDisplayIDs().count
     }
 
     /// True if disconnecting `display` now would leave no *viewable* screen. Uses online physical
@@ -279,7 +325,7 @@ final class PhysicalDisplayToggleService: ObservableObject {
         return s as String
     }
 
-    private func enumeratedDisplays() -> [PhysicalDisplayReconnectPolicy.EnumeratedDisplay] {
+    func enumeratedDisplays() -> [PhysicalDisplayReconnectPolicy.EnumeratedDisplay] {
         allDisplaysIncludingDisabled().map { id in
             let hw = PhysicalDisplayReconnectPolicy.sanitizedHardwareIdentity(
                 vendor: CGDisplayVendorNumber(id), product: CGDisplayModelNumber(id), serial: CGDisplaySerialNumber(id)
@@ -306,28 +352,31 @@ final class PhysicalDisplayToggleService: ObservableObject {
     }
 
     private func performDisconnect(_ display: DisplayInfo, returnInput: UInt16?, fromPreset: Bool) async -> Result<Void, ToggleError> {
+        guard !isDisconnectingPausedForTermination else { return .failure(.timedOut) }
         guard !softReconnectInFlight.contains(display.displayUUID) else { return .failure(.timedOut) }
         guard isSupported else { return .failure(.unsupportedPlatform) }
-        // The ID can be reassigned while the call waited its turn.
-        let displayID = onlineDisplayIDs().first { uuid(for: $0) == display.displayUUID } ?? display.displayID
+        // P1-5: Never fall back to a stale display.displayID if the UUID is no longer online.
+        guard let displayID = onlineDisplayIDs().first(where: { uuid(for: $0) == display.displayUUID }) else {
+            Self.log.notice("disconnect refused: \(display.displayUUID, privacy: .public) is no longer online")
+            return .failure(.displayNotFound)
+        }
         if wouldLeaveNoActiveDisplay(displayID) {
             Self.log.notice("disconnect refused: \(display.displayUUID, privacy: .public) id \(displayID, privacy: .public) is the last active display")
             return .failure(.wouldLeaveNoActiveDisplay)
         }
-        var holdingPreMountedSmartDummy = false
+        var unownedSmartDummyHold = false
         if CGDisplayIsOnline(displayID) != 0 && onlinePhysicalDisplayCount() <= 1 {
-            let smartDummy = VirtualDisplayService.shared
-            if !smartDummy.isSmartDummyMounted {
-                let preMounted = await smartDummy.mountBeforeLastPhysicalDisconnect()
-                if !preMounted {
-                    Self.log.notice("disconnect refused: Smart Dummy failed to pre-mount before disconnecting last display \(displayID, privacy: .public)")
-                    return .failure(.wouldLeaveNoActiveDisplay)
-                }
-                holdingPreMountedSmartDummy = true
+            // Always acquire the disconnect hold (even if Smart Dummy is already mounted) so it
+            // cannot self-yield while DDC hold or WindowServer commit is in progress (R2-4 / R3-4).
+            let preMounted = await VirtualDisplayService.shared.mountBeforeLastPhysicalDisconnect()
+            if !preMounted {
+                Self.log.notice("disconnect refused: Smart Dummy failed to pre-mount before disconnecting last display \(displayID, privacy: .public)")
+                return .failure(.wouldLeaveNoActiveDisplay)
             }
+            unownedSmartDummyHold = true
         }
         defer {
-            if holdingPreMountedSmartDummy {
+            if unownedSmartDummyHold {
                 VirtualDisplayService.shared.releaseLastPhysicalDisconnectHold()
             }
         }
@@ -359,9 +408,28 @@ final class PhysicalDisplayToggleService: ObservableObject {
 
         Self.log.notice("disconnect requested: \(display.displayUUID, privacy: .public) id \(displayID, privacy: .public)")
         let otherStates = currentStates(excluding: [displayID])
-        let result = await setEnabled(false, displayID: displayID)
+        let preCommitCheck = makeDisconnectPreCommitCheck(uuid: display.displayUUID, expectedDisplayID: displayID)
+        // R3-4 / R4-4: Track in-flight disconnect commit AND Smart Dummy hold inside `setEnabled`'s
+        // inner WindowServer defer so even a 10s timeout keeps both active until the commit settles.
+        let releaseHold = unownedSmartDummyHold
+        unownedSmartDummyHold = false
+        let counter = activeDisconnectCounter
+        counter.withLock { $0 += 1 }
+        let onTransactionFinished: @Sendable () -> Void = { @Sendable in
+            counter.withLock { $0 = max(0, $0 - 1) }
+            if releaseHold {
+                _ = Task { @MainActor in VirtualDisplayService.shared.releaseLastPhysicalDisconnectHold() }
+            }
+        }
+        let result = await setEnabled(
+            false,
+            displayID: displayID,
+            preCommitCheck: preCommitCheck,
+            onTransactionFinished: onTransactionFinished
+        )
         switch result {
         case .success:
+            clearPendingInputRestore(uuid: snapshot.uuid)
             remember(snapshot)
             PresetService.shared.noteConnectionChange()
             VirtualDisplayService.shared.evaluateNow(reason: "PhysicalDisplayDisconnected")
@@ -373,6 +441,7 @@ final class PhysicalDisplayToggleService: ObservableObject {
         case .failure(.timedOut):
             // Not proof the change failed (see ToggleError.timedOut). Without the record, a
             // disable that lands late has no Reconnect row and no blackout rescue.
+            clearPendingInputRestore(uuid: snapshot.uuid)
             remember(snapshot)
             watchLateDisconnect(snapshot.uuid, displayID: displayID, otherStates: otherStates)
         default:
@@ -421,7 +490,7 @@ final class PhysicalDisplayToggleService: ObservableObject {
     }
 
     /// The same mode in the menu's list, hidden HiDPI variants included.
-    private static func same(_ mode: CGDisplayMode, isVariableRefresh: Bool? = nil) -> (DisplayMode) -> Bool {
+    static func same(_ mode: CGDisplayMode, isVariableRefresh: Bool? = nil) -> (DisplayMode) -> Bool {
         {
             $0.width == mode.width && $0.height == mode.height && $0.pixelWidth == mode.pixelWidth
                 && $0.pixelHeight == mode.pixelHeight && abs($0.refreshRate - mode.refreshRate) < 1
@@ -429,7 +498,7 @@ final class PhysicalDisplayToggleService: ObservableObject {
         }
     }
 
-    private func restoreStates(_ states: [DisplayState]) async {
+    func restoreStates(_ states: [DisplayState]) async {
         // A mirror target's mode is driven by its source (see ResolutionService).
         let moved = {
             states.filter { state in
@@ -491,6 +560,17 @@ final class PhysicalDisplayToggleService: ObservableObject {
     private func performReconnect(uuid: String, byUser: Bool) async -> Result<Void, ToggleError> {
         guard isSupported else { return .failure(.unsupportedPlatform) }
         guard let index = disconnected.firstIndex(where: { $0.uuid == uuid }) else {
+            // P1-6 / R2-5: Display is already online in macOS, but its DDC returnInput restore is
+            // either actively in flight or persisted as pending — never misreport success!
+            if byUser {
+                if let inFlight = inputRestoreTasks[uuid] {
+                    let restored = await inFlight.value
+                    return restored ? .success(()) : .failure(.inputRestoreFailed)
+                }
+                if let pending = pendingInputRestores.first(where: { $0.uuid == uuid }) {
+                    return await retryPendingInputRestoreLocked(pending)
+                }
+            }
             return .failure(.displayNotFound)
         }
         guard !awaitingLateCommit.contains(uuid), !reapplyInFlight.contains(uuid),
@@ -524,18 +604,23 @@ final class PhysicalDisplayToggleService: ObservableObject {
         if byUser, record.isBuiltin == true, SettingsService.shared.disconnectBuiltinWhenDocked {
             standDownUntilUndock = true
         }
-        var inputRestoreFailed = false
-        if byUser, let returnInput = record.returnInput {
-            let restored: Bool
-            if let id = onlineID(for: uuid) {
-                restored = await DDCService.shared.writeInputAfterReconnect(displayID: id, value: returnInput)
-            } else {
-                restored = false
-            }
-            inputRestoreFailed = !restored
-        }
-        completeReconnect(uuid)
-        return inputRestoreFailed ? .failure(.inputRestoreFailed) : .success(())
+        // R2-5 / R6-3: Atomically persist state transition BEFORE dropping `disconnected`.
+        return await finalizeReconnectedRecord(record, byUser: byUser)
+    }
+
+    private func retryPendingInputRestoreLocked(
+        _ pending: PhysicalDisplayReconnectPolicy.PendingInputRestore
+    ) async -> Result<Void, ToggleError> {
+        guard !awaitingLateCommit.contains(pending.uuid),
+              reconnectInFlight.insert(pending.uuid).inserted else { return .failure(.timedOut) }
+        defer { reconnectInFlight.remove(pending.uuid) }
+        guard onlineID(for: pending.uuid) != nil else { return .failure(.displayNotFound) }
+        let restored = await runTrackedInputRestore(
+            uuid: pending.uuid,
+            name: pending.name,
+            returnInput: pending.returnInput
+        )
+        return restored ? .success(()) : .failure(.inputRestoreFailed)
     }
 
     private func setReconnectRequestedIfNeeded(uuid: String, byUser: Bool) -> Bool?? {
@@ -553,24 +638,42 @@ final class PhysicalDisplayToggleService: ObservableObject {
         saveDesired()
     }
 
-    private func completeReconnect(_ uuid: String) {
-        disconnected.removeAll { $0.uuid == uuid }
-        saveDesired()
+    /// R6-3: Atomically persists removal from `disconnected` BEFORE updating memory or reporting success.
+    @discardableResult
+    func completeReconnect(_ uuid: String) -> Bool {
+        let updated = PhysicalDisplayReconnectPolicy.applyPlainReconnectCompletion(
+            uuid: uuid,
+            currentPending: pendingInputRestores,
+            currentDisconnected: disconnected,
+            recordUUID: \.uuid,
+            persistTransition: { pendingSnapshot, disconnectedSnapshot in
+                persistenceStore.persistReconnectTransition(
+                    pending: pendingSnapshot,
+                    disconnected: disconnectedSnapshot
+                )
+            }
+        )
+        guard updated.saved else {
+            Self.log.error("Failed to persist reconnect removal for \(uuid, privacy: .public); preserving disconnected record")
+            return false
+        }
+        disconnected = updated.disconnected
         PresetService.shared.noteConnectionChange()
         VirtualDisplayService.shared.evaluateNow(reason: "PhysicalDisplayReconnected")
+        return true
     }
 
     /// Prefers the flag captured at disconnect time: in the all-black state, SLSGetDisplayList
     /// has collapsed to a placeholder and CGDisplayIsBuiltin answers garbage for stale IDs.
-    private func wasBuiltin(_ record: DisconnectedDisplay, id: CGDirectDisplayID) -> Bool {
+    func wasBuiltin(_ record: DisconnectedDisplay, id: CGDirectDisplayID) -> Bool {
         record.isBuiltin ?? (CGDisplayIsBuiltin(id) == 1)
     }
 
-    private func resolveCurrentID(for record: DisconnectedDisplay) -> CGDirectDisplayID? {
+    func resolveCurrentID(for record: DisconnectedDisplay) -> CGDirectDisplayID? {
         allDisplaysIncludingDisabled().first { cgUUID(for: $0) == record.uuid }
     }
 
-    private func reconnectTargets(for record: DisconnectedDisplay, rescuingBlackout: Bool) -> [CGDirectDisplayID] {
+    func reconnectTargets(for record: DisconnectedDisplay, rescuingBlackout: Bool) -> [CGDirectDisplayID] {
         let others = Set(disconnected.lazy.filter { $0.uuid != record.uuid && $0.displayID != kCGNullDirectDisplay }.map(\.displayID))
         return PhysicalDisplayReconnectPolicy.resolveTargetCandidates(
             record: .init(displayID: record.displayID, uuid: record.uuid, hardwareIdentity: record.hardwareIdentity),
@@ -583,7 +686,7 @@ final class PhysicalDisplayToggleService: ObservableObject {
     /// Safety net for softReconnect's re-enable retries all failing: sweeps every SLS-disabled
     /// display Crisp didn't disconnect on purpose, so a transient failure can't leave a screen
     /// stuck black. Leaves other apps' intentional disables alone.
-    private func reenableUnintentionallyDisabled(includingBlink: String? = nil) async {
+    func reenableUnintentionallyDisabled(includingBlink: String? = nil) async {
         let onlineSet = onlineDisplayIDs()
         let intentionalUUIDs = Set(disconnected.map { $0.uuid })
         for id in allDisplaysIncludingDisabled() where !onlineSet.contains(id) {
@@ -597,7 +700,7 @@ final class PhysicalDisplayToggleService: ObservableObject {
 
     /// Display IDs currently online. SLS-disabled displays are omitted here (see
     /// allDisplaysIncludingDisabled), so "online" doubles as the enabled check.
-    private func onlineDisplayIDs() -> Set<CGDirectDisplayID> {
+    func onlineDisplayIDs() -> Set<CGDirectDisplayID> {
         var count: UInt32 = 0
         CGGetOnlineDisplayList(0, nil, &count)
         var ids = [CGDirectDisplayID](repeating: 0, count: Int(count))
@@ -608,7 +711,7 @@ final class PhysicalDisplayToggleService: ObservableObject {
     /// True once the display is back in the online list. A successful setEnabled transaction
     /// is NOT proof: around sleep transitions it reports success while still disabled
     /// (verified live). Only enumeration counts.
-    private func verifyBackOnline(uuid displayUUID: String, timeout: TimeInterval = 1.0) async -> Bool {
+    func verifyBackOnline(uuid displayUUID: String, timeout: TimeInterval = 1.0) async -> Bool {
         for _ in 0..<max(Int(timeout * 10), 1) {
             if onlineID(for: displayUUID) != nil { return true }
             try? await Task.sleep(nanoseconds: 100_000_000)
@@ -616,13 +719,13 @@ final class PhysicalDisplayToggleService: ObservableObject {
         return onlineID(for: displayUUID) != nil
     }
 
-    private func onlineID(for displayUUID: String) -> CGDirectDisplayID? {
+    func onlineID(for displayUUID: String) -> CGDirectDisplayID? {
         onlineDisplayIDs().first { uuid(for: $0) == displayUUID }
     }
 
     /// The disable half of verifyBackOnline, untrustworthy the same way: the transaction
     /// reports what was asked, not what took.
-    private func verifyOffline(displayID: CGDirectDisplayID, timeout: TimeInterval) async -> Bool {
+    func verifyOffline(displayID: CGDirectDisplayID, timeout: TimeInterval) async -> Bool {
         for _ in 0..<max(Int(timeout * 10), 1) {
             if !onlineDisplayIDs().contains(displayID) { return true }
             try? await Task.sleep(nanoseconds: 100_000_000)
@@ -665,8 +768,39 @@ final class PhysicalDisplayToggleService: ObservableObject {
         return nil
     }
 
-    // MARK: - Reconcile / Wake restore
+    /// Displays whose remembered disconnect is mid-reapply, so a reconfiguration burst can't
+    /// stack a second attempt on the same display.
+    private var reapplyInFlight: Set<String> = []
 
+    /// The other displays' modes as of the last refresh with no remembered display online:
+    /// the arrangement WindowServer puts back once the remembered display goes off again.
+    /// Must be captured before the reapply, not live inside it (measured, not reasoned: #101).
+    /// See docs/display-notes.md (restoreStates).
+    private var baselineModes: [DisplayState] = []
+
+    /// One restore snapshot per reconcile pass, not one per record (two records each taking
+    /// their own landed the same restore twice, 19ms apart).
+    private var pendingPassModes: [DisplayState]?
+
+    private var strandedRecoveryInFlight = false
+    private var strandedRecoveryPending = false
+    private var lingeringSleepGuard: CGVirtualDisplay?
+    private static let settleRepolls = 10
+    private static let settleRepollInterval: UInt64 = 100_000_000
+    static let wakeSettleRepolls = 40
+    static let wakeSettleSpan = 15.0
+    var lastWake: DispatchTime?
+    var screensAsleep = false
+    private var restoreInFlight = false
+    private var parked: DisconnectedDisplay?
+    private let parkedKey = "crisp.PhysicalParkedDisconnect"
+    private var parkedReapplyInFlight = false
+    var standDownUntilUndock = false
+}
+
+// MARK: - Reconcile / Wake restore
+
+extension PhysicalDisplayToggleService {
     /// Re-applies a remembered disconnect once its display is back online (reboot, replug, or
     /// macOS re-enabling it) so it doesn't have to be redone by hand every boot (issue #93);
     /// drops the record if it can't take, so the list never claims a lit display is
@@ -690,7 +824,21 @@ final class PhysicalDisplayToggleService: ObservableObject {
         for record in resurfaced where record.reconnectRequested == true
             && !reconnectInFlight.contains(record.uuid)
             && !awaitingLateCommit.contains(record.uuid) {
-            completeReconnect(record.uuid)
+            if let returnInput = record.returnInput {
+                // R2-5 / R5-5: Persist pendingInputRestores atomically BEFORE dropping `disconnected`.
+                if beginInputRestoreBeforeDrop(uuid: record.uuid, name: record.name, returnInput: returnInput) {
+                    Task { @MainActor [weak self] in
+                        guard let self else { return }
+                        _ = await self.runTrackedInputRestore(
+                            uuid: record.uuid,
+                            name: record.name,
+                            returnInput: returnInput
+                        )
+                    }
+                }
+            } else {
+                completeReconnect(record.uuid)
+            }
         }
         let pending = resurfaced.filter {
             $0.reconnectRequested != true
@@ -716,20 +864,6 @@ final class PhysicalDisplayToggleService: ObservableObject {
         }
     }
 
-    /// Displays whose remembered disconnect is mid-reapply, so a reconfiguration burst can't
-    /// stack a second attempt on the same display.
-    private var reapplyInFlight: Set<String> = []
-
-    /// The other displays' modes as of the last refresh with no remembered display online:
-    /// the arrangement WindowServer puts back once the remembered display goes off again.
-    /// Must be captured before the reapply, not live inside it (measured, not reasoned: #101).
-    /// See docs/display-notes.md (restoreStates).
-    private var baselineModes: [DisplayState] = []
-
-    /// One restore snapshot per reconcile pass, not one per record (two records each taking
-    /// their own landed the same restore twice, 19ms apart).
-    private var pendingPassModes: [DisplayState]?
-
     /// Starts this pass's one restore, once a disable has actually moved things (restoreStates'
     /// window is finite).
     private func startPassRestoreIfNeeded() {
@@ -738,37 +872,85 @@ final class PhysicalDisplayToggleService: ObservableObject {
         Task { [weak self] in await self?.restoreStates(states) }
     }
 
+    private func preMountSmartDummyIfNeeded(for liveID: CGDirectDisplayID, refused: inout Bool) async -> Bool {
+        guard !refused, CGDisplayIsOnline(liveID) != 0, onlinePhysicalDisplayCount() <= 1 else {
+            return false
+        }
+        // Always hold Smart Dummy through commit (even if already mounted) so it cannot self-yield (R2-4).
+        if await VirtualDisplayService.shared.mountBeforeLastPhysicalDisconnect() {
+            return true
+        }
+        refused = true
+        return false
+    }
+
     private func reapplyRemembered(_ recordUUID: String) async {
-        guard !reconnectInFlight.contains(recordUUID) else { return }
+        guard !isDisconnectingPausedForTermination, !reconnectInFlight.contains(recordUUID) else { return }
         guard let liveID = onlineDisplayIDs().first(where: { uuid(for: $0) == recordUUID }) else { return }
         let liveIdentity: DDCServiceMatcher.Identity? = CGDisplayIsBuiltin(liveID) == 1 ? nil : .init(
             vendor: CGDisplayVendorNumber(liveID), product: CGDisplayModelNumber(liveID),
             serial: CGDisplaySerialNumber(liveID), location: DDCService.shared.channelLocation(for: liveID)
         )
         var refused = wouldLeaveNoActiveDisplay(liveID)
-        var holdingPreMountedSmartDummy = false
-        if !refused && CGDisplayIsOnline(liveID) != 0 && onlinePhysicalDisplayCount() <= 1 {
-            let smartDummy = VirtualDisplayService.shared
-            if !smartDummy.isSmartDummyMounted {
-                if await smartDummy.mountBeforeLastPhysicalDisconnect() {
-                    holdingPreMountedSmartDummy = true
-                } else {
-                    refused = true
-                }
-            }
-        }
+        var unownedSmartDummyHold = await preMountSmartDummyIfNeeded(for: liveID, refused: &refused)
         defer {
-            if holdingPreMountedSmartDummy { VirtualDisplayService.shared.releaseLastPhysicalDisconnectHold() }
+            if unownedSmartDummyHold { VirtualDisplayService.shared.releaseLastPhysicalDisconnectHold() }
         }
         Self.log.notice("remembered disconnect for \(recordUUID, privacy: .public) id \(liveID, privacy: .public): \(refused ? "refused, it is the last active display" : "re-applying", privacy: .public)")
         var stillOnline = true
         var timedOut = false
         if !refused {
-            if case .failure(.timedOut) = await setEnabled(false, displayID: liveID) { timedOut = true }
-            startPassRestoreIfNeeded()
-            stillOnline = !(await verifyOffline(displayID: liveID, timeout: 4.0))
-            if stillOnline { stillOnline = !(await verifyOffline(displayID: liveID, timeout: 2.0)) }
+            let preCommitCheck = makeDisconnectPreCommitCheck(uuid: recordUUID, expectedDisplayID: liveID)
+            let releaseHold = unownedSmartDummyHold
+            unownedSmartDummyHold = false
+            let counter = activeDisconnectCounter
+            counter.withLock { $0 += 1 }
+            let onTransactionFinished: @Sendable () -> Void = { @Sendable in
+                counter.withLock { $0 = max(0, $0 - 1) }
+                if releaseHold {
+                    _ = Task { @MainActor in VirtualDisplayService.shared.releaseLastPhysicalDisconnectHold() }
+                }
+            }
+            let outcome = await setEnabled(
+                false,
+                displayID: liveID,
+                preCommitCheck: preCommitCheck,
+                onTransactionFinished: onTransactionFinished
+            )
+            switch outcome {
+            case .failure(.timedOut):
+                timedOut = true
+            case .failure(.wouldLeaveNoActiveDisplay):
+                refused = true
+            case .failure(.displayNotFound):
+                return
+            default:
+                break
+            }
+            if !refused {
+                startPassRestoreIfNeeded()
+                stillOnline = !(await verifyOffline(displayID: liveID, timeout: 4.0))
+                if stillOnline { stillOnline = !(await verifyOffline(displayID: liveID, timeout: 2.0)) }
+            }
         }
+        finalizeReapplyRemembered(
+            recordUUID: recordUUID,
+            liveID: liveID,
+            liveIdentity: liveIdentity,
+            stillOnline: stillOnline,
+            timedOut: timedOut,
+            refused: refused
+        )
+    }
+
+    private func finalizeReapplyRemembered(
+        recordUUID: String,
+        liveID: CGDirectDisplayID,
+        liveIdentity: DDCServiceMatcher.Identity?,
+        stillOnline: Bool,
+        timedOut: Bool,
+        refused: Bool
+    ) {
         guard let idx = disconnected.firstIndex(where: { $0.uuid == recordUUID }) else { return }
         if stillOnline, !timedOut, onlineDisplayIDs().contains(liveID) {
             Self.log.notice("record dropped for \(recordUUID, privacy: .public) id \(liveID, privacy: .public): still lit")
@@ -781,21 +963,6 @@ final class PhysicalDisplayToggleService: ObservableObject {
         }
         saveDesired()
     }
-
-    private var strandedRecoveryInFlight = false
-    private var strandedRecoveryPending = false
-    private var lingeringSleepGuard: CGVirtualDisplay?
-    private static let settleRepolls = 10
-    private static let settleRepollInterval: UInt64 = 100_000_000
-    private static let wakeSettleRepolls = 40
-    private static let wakeSettleSpan = 15.0
-    private var lastWake: DispatchTime?
-    private var screensAsleep = false
-    private var restoreInFlight = false
-    private var parked: DisconnectedDisplay?
-    private let parkedKey = "crisp.PhysicalParkedDisconnect"
-    private var parkedReapplyInFlight = false
-    private var standDownUntilUndock = false
 }
 
 // MARK: - Stranded recovery & blackout rescue
@@ -803,7 +970,7 @@ final class PhysicalDisplayToggleService: ObservableObject {
 extension PhysicalDisplayToggleService {
     /// Recovery for a softReconnect the app died mid-toggle on (crash, force-quit).
     func recoverStrandedSoftReconnect() async {
-        guard isSupported else { return }
+        guard isSupported, !isDisconnectingPausedForTermination else { return }
         if strandedRecoveryInFlight {
             strandedRecoveryPending = true
             return
@@ -814,30 +981,48 @@ extension PhysicalDisplayToggleService {
         repeat {
             strandedRecoveryPending = false
             for marker in pendingSoftReconnects() {
+                guard !isDisconnectingPausedForTermination else { return }
                 guard !softReconnectInFlight.contains(marker.uuid) else { continue }
                 await recoverStrandedMarker(marker)
             }
             if lingeringSleepGuard != nil, pendingSoftReconnects().isEmpty {
                 lingeringSleepGuard = nil
             }
-        } while strandedRecoveryPending && (!pendingSoftReconnects().isEmpty || lingeringSleepGuard != nil)
+        } while !isDisconnectingPausedForTermination
+            && strandedRecoveryPending
+            && (!pendingSoftReconnects().isEmpty || lingeringSleepGuard != nil)
+    }
+
+    private func onlinePhysicalDisplayUUIDs() -> Set<String> {
+        Set(
+            onlinePhysicalDisplayIDs()
+                .filter { CGDisplayIsOnline($0) != 0 }
+                .map { uuid(for: $0) }
+        )
     }
 
     private func recoverStrandedMarker(_ marker: PendingSoftReconnect) async {
+        guard !isDisconnectingPausedForTermination else { return }
+        if PhysicalDisplayReconnectPolicy.shouldClearStrandedSoftReconnectMarker(
+            markedUUID: marker.uuid,
+            onlinePhysicalUUIDs: onlinePhysicalDisplayUUIDs(),
+            isEvaluatingTermination: isDisconnectingPausedForTermination
+        ) {
+            removePendingSoftReconnect(marker.uuid)
+            return
+        }
         let onlineIDs = onlineDisplayIDs()
         guard let targetID = PhysicalDisplayReconnectPolicy.resolveStrandedSoftReconnectID(
             markedUUID: marker.uuid, savedDisplayID: marker.displayID,
             enumerated: enumeratedDisplays(), onlineIDs: onlineIDs
         ) else {
-            removePendingSoftReconnect(marker.uuid)
-            return
-        }
-        if onlineIDs.contains(targetID) {
-            removePendingSoftReconnect(marker.uuid)
+            // R7-3: Retain marker when WindowServer temporarily omits the display (placeholder
+            // state or stale ID) so subsequent retries and quit rescue can still restore it.
             return
         }
         var recovered = false
         for _ in 0..<3 {
+            guard !isDisconnectingPausedForTermination else { return }
             if case .success = await setEnabled(true, displayID: targetID),
                await verifyBackOnline(uuid: marker.uuid) {
                 recovered = true
@@ -845,8 +1030,14 @@ extension PhysicalDisplayToggleService {
             }
             try? await Task.sleep(nanoseconds: 300_000_000)
         }
-        if !recovered { await reenableUnintentionallyDisabled() }
-        if recovered || onlineID(for: marker.uuid) != nil || onlineDisplayIDs().contains(targetID) {
+        if !recovered, !isDisconnectingPausedForTermination {
+            await reenableUnintentionallyDisabled()
+        }
+        if PhysicalDisplayReconnectPolicy.shouldClearStrandedSoftReconnectMarker(
+            markedUUID: marker.uuid,
+            onlinePhysicalUUIDs: onlinePhysicalDisplayUUIDs(),
+            isEvaluatingTermination: isDisconnectingPausedForTermination
+        ) {
             removePendingSoftReconnect(marker.uuid)
         }
     }
@@ -932,36 +1123,72 @@ extension PhysicalDisplayToggleService {
     }
 
     private func performSoftReconnect(_ display: DisplayInfo) async -> Bool {
-        guard isSupported else { return false }
+        guard isSupported, !isDisconnectingPausedForTermination else { return false }
         let blinkUUID = display.displayUUID
         // All blinks share the same temporary virtual display identity.
         guard softReconnectInFlight.isEmpty, !strandedRecoveryInFlight,
               !isDisconnected(uuid: blinkUUID) else { return false }
         softReconnectInFlight.insert(blinkUUID)
         var recoveringLateDisable = false
-        defer { if !recoveringLateDisable { softReconnectInFlight.remove(blinkUUID) } }
-        let startID = onlineID(for: blinkUUID) ?? display.displayID
+        var holdingSmartDummy = false
+        defer {
+            if !recoveringLateDisable {
+                softReconnectInFlight.remove(blinkUUID)
+                if holdingSmartDummy {
+                    VirtualDisplayService.shared.releaseLastPhysicalDisconnectHold()
+                }
+            }
+        }
+        // R2-4: Never fall back to a stale display.displayID if blinkUUID is no longer online.
+        guard let startID = onlineID(for: blinkUUID) else {
+            Self.log.notice("soft reconnect refused: \(blinkUUID, privacy: .public) is no longer online")
+            return false
+        }
         let previousMode = CGDisplayCopyDisplayMode(startID)
         let previousVRR = previousMode.flatMap { currentIsVariableRefresh(for: startID, modeID: $0.ioDisplayModeID) }
-        var sleepGuard: CGVirtualDisplay?
-        if needsBlinkSleepGuard(for: startID) {
-            sleepGuard = lingeringSleepGuard
-            lingeringSleepGuard = nil
-            if sleepGuard == nil { sleepGuard = await makeBlinkSleepGuard() }
-            if sleepGuard == nil { return false }
+        // R3-4: Whenever <=1 physical display is online, ALWAYS acquire the Smart Dummy hold
+        // regardless of whether Smart Dummy is currently mounted, keeping it pinned until settled.
+        if onlinePhysicalDisplayCount() <= 1 {
+            await VirtualDisplayService.shared.acquireLastPhysicalDisconnectHold()
+            holdingSmartDummy = true
+        }
+        guard let (sleepGuard, guardReady) = await prepareBlinkSleepGuard(for: startID), guardReady else {
+            return false
         }
         defer { withExtendedLifetime(sleepGuard) {} }
         Self.log.notice("soft reconnect blink: \(blinkUUID, privacy: .public) id \(startID, privacy: .public)")
         addPendingSoftReconnect(blinkUUID, displayID: startID)
         let (lateDisable, continuation) = AsyncStream<Result<Void, ToggleError>>.makeStream()
-        let disabled = await setEnabled(false, displayID: startID, onLateCompletion: {
-            continuation.yield($0)
-            continuation.finish()
-        })
+        let preCommitCheck = makeSoftReconnectPreCommitCheck(
+            uuid: blinkUUID,
+            expectedDisplayID: startID,
+            blinkSleepGuardDisplayID: sleepGuard?.displayID,
+            requiresSleepGuardWhenSoleDisplay: Self.hasBattery
+        )
+        let counter = activeDisconnectCounter
+        counter.withLock { $0 += 1 }
+        let onDisableFinished: @Sendable () -> Void = { @Sendable in
+            counter.withLock { $0 = max(0, $0 - 1) }
+        }
+        let disabled = await setEnabled(
+            false,
+            displayID: startID,
+            preCommitCheck: preCommitCheck,
+            onLateCompletion: {
+                continuation.yield($0)
+                continuation.finish()
+            },
+            onTransactionFinished: onDisableFinished
+        )
         if case .failure(.timedOut) = disabled {
             recoveringLateDisable = true
             if let sleepGuard { lingeringSleepGuard = sleepGuard }
-            recoverAfterLateDisable(lateDisable, uuid: blinkUUID, displayID: startID)
+            recoverAfterLateDisable(
+                lateDisable,
+                uuid: blinkUUID,
+                displayID: startID,
+                releaseSmartDummyHold: holdingSmartDummy
+            )
             return false
         }
         continuation.finish()
@@ -970,20 +1197,7 @@ extension PhysicalDisplayToggleService {
             return false
         }
         await ReconfigEvents.shared.next(for: startID, matching: .removeFlag, timeout: 0.9)
-        var backOnline = false
-        for _ in 0..<3 {
-            let targetID = PhysicalDisplayReconnectPolicy.resolveStrandedSoftReconnectID(
-                markedUUID: blinkUUID, savedDisplayID: startID,
-                enumerated: enumeratedDisplays(), onlineIDs: onlineDisplayIDs()
-            ) ?? startID
-            Task { _ = await setEnabled(true, displayID: targetID) }
-            if await verifyBackOnline(uuid: blinkUUID, timeout: 4.0) { backOnline = true; break }
-            try? await Task.sleep(nanoseconds: 300_000_000)
-        }
-        if !backOnline {
-            await reenableUnintentionallyDisabled(includingBlink: blinkUUID)
-            backOnline = await verifyBackOnline(uuid: blinkUUID, timeout: 2.0)
-        }
+        let backOnline = await reenableBlinkedDisplay(uuid: blinkUUID, startID: startID)
         guard backOnline else {
             if sleepGuard != nil { lingeringSleepGuard = sleepGuard }
             return false
@@ -995,55 +1209,31 @@ extension PhysicalDisplayToggleService {
         return true
     }
 
+    private func prepareBlinkSleepGuard(for startID: CGDirectDisplayID) async -> (CGVirtualDisplay?, Bool)? {
+        guard needsBlinkSleepGuard(for: startID) else { return (nil, true) }
+        var sleepGuard = lingeringSleepGuard
+        lingeringSleepGuard = nil
+        if sleepGuard == nil { sleepGuard = await makeBlinkSleepGuard() }
+        guard let sleepGuard else { return nil }
+        return (sleepGuard, true)
+    }
+
     private func needsBlinkSleepGuard(for displayID: CGDirectDisplayID) -> Bool {
         Self.hasBattery && CGDisplayIsActive(displayID) != 0 && physicalActiveDisplayCount() <= 1
             && !VirtualDisplayService.shared.isSmartDummyMounted
     }
 
-    private func recoverAfterLateDisable(
-        _ completion: AsyncStream<Result<Void, ToggleError>>, uuid: String, displayID: CGDirectDisplayID
-    ) {
-        // A display that is still online can disappear until the WindowServer call returns.
-        Task {
-            for await result in completion {
-                if case .success = result {
-                    _ = await verifyOffline(displayID: displayID, timeout: 0.9)
-                }
-                softReconnectInFlight.remove(uuid)
-                await recoverStrandedSoftReconnect()
-            }
-        }
-    }
-
-    private func restoreBlinkMode(
-        _ previous: CGDisplayMode, isVariableRefresh: Bool?, displayID: CGDirectDisplayID
-    ) async {
-        // Re-enumeration renumbers every mode ID, so re-find the previous mode by parameters.
-        let modes = DisplayMode.availableModes(for: displayID)
-        let matches: (DisplayMode) -> Bool
-        let target: DisplayMode
-        if let vrr = isVariableRefresh,
-           let exact = modes.first(where: Self.same(previous, isVariableRefresh: vrr)) {
-            matches = Self.same(previous, isVariableRefresh: vrr)
-            target = exact
-        } else if let fallback = modes.first(where: Self.same(previous)) {
-            matches = Self.same(previous)
-            target = fallback
-        } else {
-            return
-        }
-        for _ in 0..<4 {
-            if CGDisplayCopyDisplayMode(displayID)?.ioDisplayModeID == target.id { break }
-            _ = await ResolutionService.shared.reapply(on: displayID, where: matches)
-            try? await Task.sleep(nanoseconds: 500_000_000)
-        }
-    }
-
     /// Runs SLSConfigureDisplayEnabled inside a CG transaction with `.permanently` (matching
     /// Lunar BlackOut, screen_tune, BetterDisplay), which is what makes the disconnect stick.
-    private func setEnabled(
-        _ enabled: Bool, displayID: CGDirectDisplayID,
-        onLateCompletion: (@Sendable (Result<Void, ToggleError>) -> Void)? = nil
+    /// When `preCommitCheck` is provided, it runs INSIDE `CGHelpers.runWithTimeout` immediately
+    /// before `CGBeginDisplayConfiguration` while DDC hold is active, eliminating any actor-hop
+    /// TOCTOU window (R2-4).
+    func setEnabled(
+        _ enabled: Bool,
+        displayID: CGDirectDisplayID,
+        preCommitCheck: (@Sendable () -> ToggleError?)? = nil,
+        onLateCompletion: (@Sendable (Result<Void, ToggleError>) -> Void)? = nil,
+        onTransactionFinished: (@Sendable () -> Void)? = nil
     ) async -> Result<Void, ToggleError> {
         let action = enabled ? "enable" : "disable"
         let waited = DispatchTime.now()
@@ -1059,8 +1249,15 @@ extension PhysicalDisplayToggleService {
             seconds: 10, fallback: .failure(.timedOut), onLateCompletion: onLateCompletion
         ) {
             // Released when the transaction returns, which can be after the wrapper gave up:
-            // DDC must stay parked while a late commit is still in WindowServer.
-            defer { releaseDDC() }
+            // DDC and Smart Dummy hold must stay parked while a late commit is still in WindowServer.
+            defer {
+                releaseDDC()
+                onTransactionFinished?()
+            }
+            if let refusal = preCommitCheck?() {
+                Self.log.notice("\(action, privacy: .public) \(displayID, privacy: .public): refused at pre-commit boundary (\(refusal.description, privacy: .public))")
+                return .failure(refusal)
+            }
             var config: CGDisplayConfigRef?
             guard CGBeginDisplayConfiguration(&config) == .success, let cfg = config else {
                 Self.log.error("\(action, privacy: .public) \(displayID, privacy: .public): CGBeginDisplayConfiguration failed")
@@ -1102,7 +1299,7 @@ extension PhysicalDisplayToggleService {
 // MARK: - Parked record and persistence
 
 extension PhysicalDisplayToggleService {
-    private func park(_ record: DisconnectedDisplay) {
+    func park(_ record: DisconnectedDisplay) {
         guard record.isBuiltin == true, record.companions?.isEmpty == false else { return }
         Self.log.notice("parked disconnect for \(record.uuid, privacy: .public), re-applies with \(record.companions?.count ?? 0, privacy: .public) external(s)")
         setParked(record)
@@ -1176,22 +1373,6 @@ extension PhysicalDisplayToggleService {
         guard let data = UserDefaults.standard.data(forKey: parkedKey) else { return }
         parked = try? JSONDecoder().decode(DisconnectedDisplay.self, from: data)
     }
-
-    // MARK: - Persistence
-
-    private func saveDesired() {
-        guard let data = try? JSONEncoder().encode(disconnected) else { return }
-        UserDefaults.standard.set(data, forKey: desiredKey)
-    }
-
-    private func loadDesired() {
-        guard let data = UserDefaults.standard.data(forKey: desiredKey),
-              let decoded = try? JSONDecoder().decode([DisconnectedDisplay].self, from: data)
-        else { return }
-        disconnected = decoded
-        // Nothing is disconnected yet; this only seeds the "Disconnected" UI. The first
-        // refresh after launch re-applies it through reconcile(), where the safety rails are.
-    }
 }
 
 // MARK: - Late commits
@@ -1212,188 +1393,5 @@ extension PhysicalDisplayToggleService {
         disconnected.append(snapshot)
         saveDesired()
         if parked?.uuid == snapshot.uuid { setParked(nil) }
-    }
-
-    /// A timed-out disconnect: decided by enumeration. If it never lands, reconcile re-applies
-    /// the record, or drops it if the display stays lit.
-    private func watchLateDisconnect(_ uuid: String, displayID: CGDirectDisplayID, otherStates: [DisplayState]) {
-        awaitingLateCommit.insert(uuid)
-        Task { [weak self] in
-            guard let self else { return }
-            let landed = await verifyOffline(displayID: displayID, timeout: Self.lateCommitWindow)
-            awaitingLateCommit.remove(uuid)
-            Self.log.notice("timed-out disconnect of \(uuid, privacy: .public): \(landed ? "landed late" : "not landed after the late-commit window", privacy: .public)")
-            if landed {
-                await restoreStates(otherStates)
-                VirtualDisplayService.shared.evaluateNow(reason: "PhysicalDisplayLateDisconnected")
-            }
-            displayManager?.refreshDisplays()
-        }
-    }
-
-    /// A timed-out reconnect: the record drops once the display is back online. The input is
-    /// not written back after a late landing.
-    private func watchLateReconnect(_ uuid: String, byUser: Bool) {
-        awaitingLateCommit.insert(uuid)
-        Task { [weak self] in
-            guard let self else { return }
-            let landed = await verifyBackOnline(uuid: uuid, timeout: Self.lateCommitWindow)
-            if landed {
-                if let record = disconnected.first(where: { $0.uuid == uuid }) {
-                    if !byUser {
-                        park(record)
-                    } else if record.isBuiltin == true, SettingsService.shared.disconnectBuiltinWhenDocked {
-                        standDownUntilUndock = true
-                    }
-                }
-                completeReconnect(uuid)
-            }
-            awaitingLateCommit.remove(uuid)
-            Self.log.notice("timed-out reconnect of \(uuid, privacy: .public): \(landed ? "landed late, record dropped" : "not landed after the late-commit window", privacy: .public)")
-            displayManager?.refreshDisplays()
-        }
-    }
-}
-
-// MARK: - Sleep and wake
-
-extension PhysicalDisplayToggleService {
-    /// didWake and screensDidWake both: the blackout restore waits longer near a wake (#168).
-    /// willSleep and screensDidSleep: a display enabled while macOS takes the screens down
-    /// stays off until logout, so the restore stands down until the next wake (#246).
-    private func observeSleepAndWake() {
-        for name in [NSWorkspace.didWakeNotification, NSWorkspace.screensDidWakeNotification] {
-            wakeObservers.append(NSWorkspace.shared.notificationCenter.addObserver(
-                forName: name, object: nil, queue: .main
-            ) { [weak self] _ in
-                MainActor.assumeIsolated { self?.noteWake() }
-            })
-        }
-        for name in [NSWorkspace.willSleepNotification, NSWorkspace.screensDidSleepNotification] {
-            wakeObservers.append(NSWorkspace.shared.notificationCenter.addObserver(
-                forName: name, object: nil, queue: .main
-            ) { [weak self] _ in
-                MainActor.assumeIsolated { self?.screensAsleep = true }
-            })
-        }
-    }
-
-    private func noteWake() {
-        lastWake = .now()
-        screensAsleep = false
-        Self.log.notice("wake noted: the blackout restore allows \(Self.wakeSettleRepolls, privacy: .public) re-polls for \(Int(Self.wakeSettleSpan), privacy: .public) s")
-        // A rescue that stood down while the screens were asleep gets no callback to re-ask it
-        // when only the screens wake (a display sleep, or a keyboard wake in clamshell).
-        restoreIfNoActiveDisplay()
-    }
-}
-
-extension PhysicalDisplayToggleService {
-    /// True when the built-in display was disconnected while docked, the lid is open, and an
-    /// undock caused Smart Dummy to mount before blackout rescue could restore the built-in panel.
-    var canRestoreOpenLidBuiltin: Bool {
-        SettingsService.shared.disconnectBuiltinWhenDocked
-            && !PowerAndTopologyMonitor.readIsClamshellClosed()
-            && disconnected.contains { $0.isBuiltin == true }
-    }
-
-    /// Synchronous quit-time safety rail called before `VirtualDisplayService.shared.shutdown()`:
-    /// if disconnecting the last physical display relied on Smart Dummy and zero online physical
-    /// displays remain, synchronously re-enable a disconnected physical display (built-in first)
-    /// so tearing down Smart Dummy never leaves the machine black across exit or reboot.
-    func restoreAtLeastOnePhysicalDisplaySync() {
-        guard isSupported, !disconnected.isEmpty, onlinePhysicalDisplayCount() == 0 else { return }
-
-        let candidates = disconnected
-            .map { record in (record, resolveCurrentID(for: record) ?? record.displayID) }
-            .sorted { wasBuiltin($0.0, id: $0.1) && !wasBuiltin($1.0, id: $1.1) }
-
-        for (record, resolvedID) in candidates {
-            let hw = reconnectTargets(for: record, rescuingBlackout: true)
-            let candidateIDs = hw.isEmpty ? [resolvedID, record.displayID].filter { $0 != kCGNullDirectDisplay } : hw
-            for targetID in candidateIDs {
-                var config: CGDisplayConfigRef?
-                guard CGBeginDisplayConfiguration(&config) == .success, let cfg = config else { continue }
-                let setErr = SLSConfigureDisplayEnabled(cfg, targetID, true)
-                guard setErr == .success else {
-                    CGCancelDisplayConfiguration(cfg)
-                    continue
-                }
-                let completeErr = CGCompleteDisplayConfiguration(cfg, .permanently)
-                guard completeErr == .success else { continue }
-                Self.log.notice("quit rescue: synchronously restored display \(record.uuid, privacy: .public) id \(targetID, privacy: .public)")
-                park(record)
-                disconnected.removeAll { $0.uuid == record.uuid }
-                saveDesired()
-                return
-            }
-        }
-        Self.log.error("quit rescue: failed to synchronously restore any disconnected physical display")
-    }
-
-    /// The disconnected displays that are still plugged in, which the panel offers to
-    /// reconnect. An unplugged one keeps its record, so a re-plug turns it off again (#101),
-    /// but gets no row: Reconnect cannot bring it back.
-    var reconnectable: [DisconnectedDisplay] {
-        guard disconnected.contains(where: { $0.isBuiltin != true }) else { return disconnected }
-        let attached = attachedExternalDisplays()
-        let online = displayManager?.displays.filter { !$0.isBuiltin && $0.isOnline } ?? []
-        let onlineEntries: [(uuid: String, name: String, identity: DDCServiceMatcher.Identity)] = online.map {
-            ($0.displayUUID, $0.name, Self.hardwareIdentity(for: $0))
-        }
-        return disconnected.filter { record in
-            if record.isBuiltin == true { return true }
-            let peers = disconnected.filter { $0.uuid != record.uuid && $0.isBuiltin != true }
-            let onlinePeers = onlineEntries.filter { $0.uuid != record.uuid }
-            let identities = peers.compactMap(\.hardwareIdentity) + onlinePeers.map(\.identity)
-            if attached.contains(where: { name, identity in
-                if let saved = record.hardwareIdentity, let identity {
-                    return saved.matchesAttachment(identity, excluding: identities)
-                }
-                guard let name, PhysicalDisplayReconnectPolicy.matchesProductName(record.name, productName: name) else { return false }
-                return !(peers.map(\.name) + onlinePeers.map(\.name)).contains {
-                    PhysicalDisplayReconnectPolicy.matchesProductName($0, productName: name)
-                }
-            }) {
-                return true
-            }
-            return PhysicalDisplayReconnectPolicy.hasUnclaimedIdenticalAttachment(
-                recordName: record.name, savedIdentity: record.hardwareIdentity,
-                attached: attached, onlinePeers: onlinePeers.map { ($0.name, $0.identity) }
-            )
-        }
-    }
-
-    private static func hardwareIdentity(for display: DisplayInfo) -> DDCServiceMatcher.Identity {
-        let id = display.displayID
-        return .init(vendor: CGDisplayVendorNumber(id), product: CGDisplayModelNumber(id),
-                     serial: CGDisplaySerialNumber(id), location: DDCService.shared.channelLocation(for: id))
-    }
-
-    /// The framebuffer's EDID attributes disappear at unplug, even when SkyLight still lists its ID.
-    private func attachedExternalDisplays() -> [(String?, DDCServiceMatcher.Identity?)] {
-        var attached: [(String?, DDCServiceMatcher.Identity?)] = []
-        var iterator: io_iterator_t = 0
-        guard IOServiceGetMatchingServices(
-            kIOMainPortDefault, IOServiceMatching("IOMobileFramebufferShim"), &iterator
-        ) == KERN_SUCCESS else { return attached }
-        defer { IOObjectRelease(iterator) }
-        var entry = IOIteratorNext(iterator)
-        while entry != IO_OBJECT_NULL {
-            let attributes = IORegistryEntryCreateCFProperty(
-                entry, "DisplayAttributes" as CFString, kCFAllocatorDefault, 0
-            )?.takeRetainedValue() as? [String: Any]
-            if let product = attributes?["ProductAttributes"] as? [String: Any] {
-                var path = [CChar](repeating: 0, count: 1024)
-                let location = IORegistryEntryGetPath(entry, kIOServicePlane, &path) == KERN_SUCCESS
-                    ? String(bytes: path.prefix(while: { $0 != 0 }).map(UInt8.init(bitPattern:)), encoding: .utf8)
-                    : nil
-                attached.append((product["ProductName"] as? String,
-                                 DDCService.displayIdentity(from: product, location: location)))
-            }
-            IOObjectRelease(entry)
-            entry = IOIteratorNext(iterator)
-        }
-        return attached
     }
 }

@@ -760,6 +760,13 @@ final class DDCService: ObservableObject, @unchecked Sendable {
         return release
     }
 
+    /// Synchronous bounded-acquisition DDC hold used by termination rescue (R4-7).
+    /// `acquireTimeout` bounds ONLY waiting for in-flight I2C to drain; once acquired, DDC stays
+    /// paused until the caller explicitly invokes the returned release closure after commit returns.
+    func holdSync(acquireTimeout: TimeInterval) -> (@Sendable () -> Void)? {
+        operationQueues.holdSync(acquireTimeout: acquireTimeout)
+    }
+
 }
 
 // MARK: - Public Async API (with retry)

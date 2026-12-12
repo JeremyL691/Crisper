@@ -42,20 +42,24 @@ final class KeepAwakeService: ObservableObject {
     private var monitoringStarted = false
     private var powerSourceRunLoopSource: CFRunLoopSource?
     private var wakeObserver: NSObjectProtocol?
+    private var powerResampleTask: Task<Void, Never>?
+    private var powerResampleAttempts = 0
     private var clamshellCancellables = Set<AnyCancellable>()
 
     private init() {
         let initialConfig = Self.loadConfig()
-        let onAC = PowerAndTopologyMonitor.readIsOnACPower()
+        let powerSource = PowerAndTopologyMonitor.readPowerSourceState()
         let battery = PowerAndTopologyMonitor.readBatteryPercentage()
+        let hasBattery = PowerAndTopologyMonitor.hasInternalBattery
         let decision = KeepAwakePolicy.evaluate(
             config: initialConfig,
-            isOnACPower: onAC,
+            powerSource: powerSource,
             batteryPercent: battery,
+            hasInternalBattery: hasBattery,
             isDisabledByPolicy: Self.isDisabledByPolicy
         )
         config = initialConfig
-        isOnACPower = onAC
+        isOnACPower = (powerSource == .ac)
         batteryPercent = battery
         phase = decision.phase
         isClosedDisplayBatteryCutoffActive = decision.isClosedDisplayBatteryCutoffActive
@@ -109,9 +113,30 @@ final class KeepAwakeService: ObservableObject {
         evaluate(reason: "Startup")
     }
 
+    /// R4-6: Reversible pre-termination pause for `applicationShouldTerminate`: releases active
+    /// power assertions immediately WITHOUT unregistering power-source / wake observers so a
+    /// cancelled quit can restore Keep Awake cleanly via `resumeAfterCancelledTermination()`.
+    func prepareForTermination() {
+        powerResampleTask?.cancel()
+        powerResampleTask = nil
+        powerResampleAttempts = 0
+        releaseAllAssertions()
+        isActive = false
+        isClosedDisplayBatteryCutoffActive = false
+        phase = .disabled
+    }
+
+    /// R4-6: Re-evaluates Keep Awake assertions and closed-display lease after quit is cancelled.
+    func resumeAfterCancelledTermination() {
+        evaluate(reason: "TerminationCancelled", promptAuthorizationIfNeeded: false)
+    }
+
     /// Releases all active assertions and unregisters power/wake monitors without
     /// altering persisted `config`.
     func shutdown() {
+        powerResampleTask?.cancel()
+        powerResampleTask = nil
+        powerResampleAttempts = 0
         if let obs = wakeObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(obs)
             wakeObserver = nil
@@ -197,8 +222,10 @@ final class KeepAwakeService: ObservableObject {
         trigger: KeepAwakeEvaluationTrigger = .control,
         promptAuthorizationIfNeeded: Bool = false
     ) {
-        let onAC = PowerAndTopologyMonitor.readIsOnACPower()
+        let powerSource = PowerAndTopologyMonitor.readPowerSourceState()
+        let onAC = (powerSource == .ac)
         let battery = PowerAndTopologyMonitor.readBatteryPercentage()
+        let hasBattery = PowerAndTopologyMonitor.hasInternalBattery
         isOnACPower = onAC
         batteryPercent = battery
 
@@ -206,8 +233,9 @@ final class KeepAwakeService: ObservableObject {
         let previousCutoff = isClosedDisplayBatteryCutoffActive
         let decision = KeepAwakePolicy.evaluate(
             config: config,
-            isOnACPower: onAC,
+            powerSource: powerSource,
             batteryPercent: battery,
+            hasInternalBattery: hasBattery,
             isDisabledByPolicy: Self.isDisabledByPolicy
         )
         phase = decision.phase
@@ -216,8 +244,19 @@ final class KeepAwakeService: ObservableObject {
         if previousPhase != decision.phase || previousCutoff != decision.isClosedDisplayBatteryCutoffActive {
             let batDesc = battery.map { "\($0)%" } ?? "none"
             Self.log.notice(
-                "[\(reason, privacy: .public)] keep-awake \(previousPhase.rawValue, privacy: .public) -> \(decision.phase.rawValue, privacy: .public) (mode=\(self.config.mode.rawValue, privacy: .public), ac=\(onAC, privacy: .public), bat=\(batDesc, privacy: .public), disableSleep=\(decision.shouldDisableSystemSleep, privacy: .public))"
+                "[\(reason, privacy: .public)] keep-awake \(previousPhase.rawValue, privacy: .public) -> \(decision.phase.rawValue, privacy: .public) (mode=\(self.config.mode.rawValue, privacy: .public), power=\(powerSource.rawValue, privacy: .public), bat=\(batDesc, privacy: .public), disableSleep=\(decision.shouldDisableSystemSleep, privacy: .public))"
             )
+        }
+
+        let needsResample = config.isEnabled && !Self.isDisabledByPolicy && (
+            powerSource == .unknown || (hasBattery && powerSource == .battery && battery == nil)
+        )
+        if needsResample {
+            schedulePowerResampleIfNeeded()
+        } else {
+            powerResampleTask?.cancel()
+            powerResampleTask = nil
+            powerResampleAttempts = 0
         }
 
         if decision.shouldHoldAssertion {
@@ -253,6 +292,17 @@ final class KeepAwakeService: ObservableObject {
             decision.shouldDisableSystemSleep,
             promptIfNeeded: promptAuthorizationIfNeeded
         )
+    }
+
+    private func schedulePowerResampleIfNeeded() {
+        guard monitoringStarted, powerResampleTask == nil, powerResampleAttempts < 3 else { return }
+        powerResampleAttempts += 1
+        powerResampleTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 500_000_000)
+            guard let self, !Task.isCancelled else { return }
+            self.powerResampleTask = nil
+            self.evaluate(reason: "PowerSourceResample", trigger: .powerSourceChange)
+        }
     }
 
     private func ensureAssertion(id: inout IOPMAssertionID, type: String, name: String) {

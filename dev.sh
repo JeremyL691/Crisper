@@ -49,8 +49,9 @@ echo "==> Compiling Crisper $VERSION ($BUILD)..."
     -o Crisper-bin
 
 echo "==> Compiling crisperctl..."
-swiftc -O -swift-version 6 -target arm64-apple-macos14.0 \
+swiftc -O -swift-version 6 -target arm64-apple-macos14.0 -framework IOKit \
     Sources/crispctl/*.swift Crisp/Models/CrispControlModel.swift Crisp/Models/BrightnessKeySteps.swift \
+    Crisp/Models/PowerGuardLocking.swift \
     -o crisperctl-bin
 
 echo "==> Packaging standalone ${APP}..."

@@ -32,30 +32,30 @@ final class HiDPIService: @unchecked Sendable {
                      product: UInt32,
                      nativeWidth: Int,
                      nativeHeight: Int) async -> String? {
-        return enableHiDPIPlist(vendor: vendor, product: product,
-                                nativeWidth: nativeWidth, nativeHeight: nativeHeight)
+        return await enableHiDPIPlist(vendor: vendor, product: product,
+                                      nativeWidth: nativeWidth, nativeHeight: nativeHeight)
     }
 
     /// Legacy single-path enable (plist only).
-    func enableHiDPI(vendor: UInt32, product: UInt32, nativeWidth: Int, nativeHeight: Int) -> String? {
-        enableHiDPIPlist(vendor: vendor, product: product,
-                         nativeWidth: nativeWidth, nativeHeight: nativeHeight)
+    func enableHiDPI(vendor: UInt32, product: UInt32, nativeWidth: Int, nativeHeight: Int) async -> String? {
+        await enableHiDPIPlist(vendor: vendor, product: product,
+                               nativeWidth: nativeWidth, nativeHeight: nativeHeight)
     }
 
     /// Disables HiDPI for an external display by removing Crisper's added modes.
     func disableHiDPI(for displayID: CGDirectDisplayID,
                       vendor: UInt32,
-                      product: UInt32) -> String? {
+                      product: UInt32) async -> String? {
         let legacyModes = panelNativeSize(for: displayID).map {
             generateScaledModes(nativeWidth: $0.width, nativeHeight: $0.height)
         } ?? []
-        return disableHiDPIPlist(vendor: vendor, product: product, legacyModes: legacyModes)
+        return await disableHiDPIPlist(vendor: vendor, product: product, legacyModes: legacyModes)
     }
 
     func disableSmoothScaling(vendor: UInt32, product: UInt32,
-                              nativeWidth: Int, nativeHeight: Int) -> String? {
+                              nativeWidth: Int, nativeHeight: Int) async -> String? {
         let legacyModes = generateSmoothScaledModes(nativeWidth: nativeWidth, nativeHeight: nativeHeight)
-        return disableHiDPIPlist(vendor: vendor, product: product, legacyModes: legacyModes)
+        return await disableHiDPIPlist(vendor: vendor, product: product, legacyModes: legacyModes)
     }
 
     /// Refreshes availableModes on the given DisplayInfo after enabling HiDPI.
@@ -92,14 +92,14 @@ final class HiDPIService: @unchecked Sendable {
     /// privileged write (and its admin prompt) when the plist already matches.
     /// See docs/display-notes.md (HiDPIService).
     func enableSmoothScaling(vendor: UInt32, product: UInt32,
-                             nativeWidth: Int, nativeHeight: Int) -> String? {
+                             nativeWidth: Int, nativeHeight: Int) async -> String? {
         let target = generateSmoothScaledModes(nativeWidth: nativeWidth, nativeHeight: nativeHeight)
         if overridePlistMatches(vendor: vendor, product: product, scaledModes: target) {
             // Already installed; re-probe (no admin) in case the modes need re-enumerating.
             triggerDisplayReenumeration(vendor: vendor, product: product)
             return nil
         }
-        return writeScaledModesPlist(vendor: vendor, product: product, scaledModes: target)
+        return await writeScaledModesPlist(vendor: vendor, product: product, scaledModes: target)
     }
 
     /// True when enabling smooth scaling would need a privileged write (admin prompt),
@@ -115,15 +115,15 @@ final class HiDPIService: @unchecked Sendable {
     // MARK: - Plist Override
 
     private func enableHiDPIPlist(vendor: UInt32, product: UInt32,
-                                  nativeWidth: Int, nativeHeight: Int) -> String? {
-        writeScaledModesPlist(vendor: vendor, product: product,
-                              scaledModes: generateScaledModes(nativeWidth: nativeWidth,
-                                                               nativeHeight: nativeHeight))
+                                  nativeWidth: Int, nativeHeight: Int) async -> String? {
+        await writeScaledModesPlist(vendor: vendor, product: product,
+                                    scaledModes: generateScaledModes(nativeWidth: nativeWidth,
+                                                                     nativeHeight: nativeHeight))
     }
 
     /// Writes the override plist with the given scale-resolutions entries via admin auth,
     /// then re-probes so macOS re-enumerates modes. Shared by normal HiDPI and smooth scaling.
-    private func writeScaledModesPlist(vendor: UInt32, product: UInt32, scaledModes: [Data]) -> String? {
+    private func writeScaledModesPlist(vendor: UInt32, product: UInt32, scaledModes: [Data]) async -> String? {
         let command: String?
         do {
             let previous = try readOverride(vendor: vendor, product: product)
@@ -132,7 +132,7 @@ final class HiDPIService: @unchecked Sendable {
         } catch {
             return "Failed to generate override: \(error.localizedDescription)"
         }
-        if let command, let err = executePrivilegedCommand(command) {
+        if let command, let err = await executePrivilegedCommand(command) {
             return err
         }
 
@@ -141,12 +141,12 @@ final class HiDPIService: @unchecked Sendable {
         return nil
     }
 
-    private func disableHiDPIPlist(vendor: UInt32, product: UInt32, legacyModes: [Data] = []) -> String? {
+    private func disableHiDPIPlist(vendor: UInt32, product: UInt32, legacyModes: [Data] = []) async -> String? {
         do {
             guard let previous = try readOverride(vendor: vendor, product: product) else { return nil }
             let command = try HiDPIOverrideCommand.uninstall(
                 vendor: vendor, product: product, previous: previous, legacyModes: legacyModes)
-            return executePrivilegedCommand(command)
+            return await executePrivilegedCommand(command)
         } catch {
             return error.localizedDescription
         }
@@ -154,41 +154,21 @@ final class HiDPIService: @unchecked Sendable {
 
     // MARK: - Helpers
 
-    /// Executes a shell command with administrator privileges via AppleScript.
-    /// Escapes the shell command internally for the AppleScript string literal.
-    /// Returns nil on success, or an error message on failure.
-    func executePrivilegedCommand(_ command: String) -> String? {
-        let escaped = HiDPIOverrideCommand.appleScriptLiteral(command)
-        let script = """
-            do shell script "\(escaped)" with administrator privileges
-            """
-        var error: NSDictionary?
-        guard let appleScript = NSAppleScript(source: script) else {
-            return "Failed to create AppleScript"
+    /// Executes a shell command with administrator privileges off `@MainActor` via
+    /// `PrivilegedHelperService.runAdministratorShellScript` (parallel pipe draining + timeout),
+    /// so modal admin sheets never stall `BrightnessKeyService`'s key tap or main runloop (P2-2).
+    func executePrivilegedCommand(_ command: String) async -> String? {
+        let result = await PrivilegedHelperService.shared.runAdministratorShellScript(command)
+        switch result {
+        case .success:
+            return nil
+        case .failure(.authorizationCancelled):
+            return "User canceled authorization"
+        case let .failure(.authorizationFailed(message)):
+            return "Administrator authorization failed: \(message)"
+        case let .failure(error):
+            return "Administrator authorization failed: \(error.localizedDescription)"
         }
-        // The auth dialog steals key focus and would trip the panel's auto-dismiss;
-        // suppress it, and keep suppression alive briefly after the dialog closes.
-        PanelOpenGuard.suppressAutoDismiss = true
-        let generation = PanelOpenGuard.suppressGeneration
-        defer {
-            Task { @MainActor in
-                try? await Task.sleep(nanoseconds: 500_000_000)
-                // Skip if a newer suppression window opened since (caller wraps a whole
-                // soft-reconnect in one); resetting here would clear it mid-reconnect.
-                if PanelOpenGuard.suppressGeneration == generation {
-                    PanelOpenGuard.suppressAutoDismiss = false
-                }
-            }
-        }
-        appleScript.executeAndReturnError(&error)
-        if let error = error {
-            let msg = error[NSAppleScript.errorMessage] as? String ?? "Unknown error"
-            if msg.contains("canceled") || msg.contains("Cancel") {
-                return "User canceled authorization"
-            }
-            return "Administrator authorization failed: \(msg)"
-        }
-        return nil
     }
 
     private func triggerDisplayReenumeration(vendor: UInt32, product: UInt32) {

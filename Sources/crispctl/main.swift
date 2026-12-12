@@ -1,5 +1,226 @@
 import Darwin
 import Foundation
+import IOKit
+
+private let kPMSetClamshellSleepStateSelector: UInt32 = 12
+private nonisolated(unsafe) var gPmsetExecTerminated: sig_atomic_t = 0
+
+private func openRootDomainConnection() -> io_connect_t {
+    let rootDomain = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPMrootDomain"))
+    guard rootDomain != IO_OBJECT_NULL else { return IO_OBJECT_NULL }
+    defer { IOObjectRelease(rootDomain) }
+    var conn: io_connect_t = IO_OBJECT_NULL
+    guard IOServiceOpen(rootDomain, mach_task_self_, 0, &conn) == KERN_SUCCESS,
+          conn != IO_OBJECT_NULL else {
+        return IO_OBJECT_NULL
+    }
+    return conn
+}
+
+/// R3-3: Clears IOPMrootDomain Selector 12, verifying `IOConnectCallScalarMethod`'s return code.
+/// On failure, closes the stale connection, reopens `IOPMrootDomain`, and retries up to 3 times
+/// with bounded 50ms / 100ms / 200ms backoff.
+private func resetKernelClamshellSleepDisabled(conn: inout io_connect_t) -> Bool {
+    let backoffsUs: [useconds_t] = [50_000, 100_000, 200_000]
+    for attempt in 0..<4 {
+        if conn == IO_OBJECT_NULL {
+            conn = openRootDomainConnection()
+        }
+        if conn != IO_OBJECT_NULL {
+            var disableSleep: UInt64 = 0
+            var outCount: UInt32 = 0
+            let kr = IOConnectCallScalarMethod(
+                conn,
+                kPMSetClamshellSleepStateSelector,
+                &disableSleep,
+                1,
+                nil,
+                &outCount
+            )
+            if kr == KERN_SUCCESS {
+                return true
+            }
+            IOServiceClose(conn)
+            conn = IO_OBJECT_NULL
+        }
+        if attempt < backoffsUs.count {
+            usleep(backoffsUs[attempt])
+        }
+    }
+    return false
+}
+
+private func defaultCrashGuardLockPath() -> String {
+    FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent("Library/Application Support/Crisper/pmset-sleep.lock")
+        .path
+}
+
+private func writeAllBytes(_ bytes: [UInt8], to fd: Int32) {
+    bytes.withUnsafeBytes { raw in
+        guard var base = raw.baseAddress else { return }
+        var remaining = raw.count
+        while remaining > 0 {
+            let written = Darwin.write(fd, base, remaining)
+            if written > 0 {
+                base = base.advanced(by: written)
+                remaining -= written
+            } else if written < 0 && errno == EINTR {
+                continue
+            } else {
+                break
+            }
+        }
+    }
+}
+
+private func parseLockFlag(in flags: [String]) -> String {
+    for flag in ["--lock", "--lock-file"] {
+        if let idx = flags.firstIndex(of: flag), idx + 1 < flags.count {
+            return flags[idx + 1]
+        }
+    }
+    return defaultCrashGuardLockPath()
+}
+
+private func parseDoubleFlag(_ flag: String, in flags: [String], defaultValue: TimeInterval) -> TimeInterval {
+    guard let idx = flags.firstIndex(of: flag), idx + 1 < flags.count,
+          let parsed = TimeInterval(flags[idx + 1]), parsed > 0 else {
+        return defaultValue
+    }
+    return parsed
+}
+
+/// R3-1: Internal lock-holding executor `--pmset-exec --lock <lockPath> -- <pmset args...>`.
+/// Holds `flock(LOCK_EX)` inside this independent child process across `posix_spawn` + `waitpid`
+/// of `/usr/bin/sudo -n /usr/bin/pmset <args>` AND a post-write `/usr/bin/pmset -g` readback so
+/// even parent `SIGKILL` cannot release the lock before the write completes.
+private func runPmsetExecIfRequested(arguments: [String]) {
+    guard arguments.first == "--pmset-exec" else { return }
+    let rest = Array(arguments.dropFirst())
+    guard let separatorIndex = rest.firstIndex(of: "--") else {
+        Darwin._exit(64)
+    }
+    let flags = Array(rest[..<separatorIndex])
+    let pmsetArgs = Array(rest[(separatorIndex + 1)...])
+
+    gPmsetExecTerminated = 0
+    signal(SIGTERM) { _ in gPmsetExecTerminated = 1 }
+    signal(SIGINT) { _ in gPmsetExecTerminated = 1 }
+
+    let config = PmsetExecEngine.Config(
+        lockPath: parseLockFlag(in: flags),
+        arguments: pmsetArgs,
+        lockTimeout: parseDoubleFlag("--lock-timeout", in: flags, defaultValue: 3.0),
+        commandTimeout: parseDoubleFlag("--timeout", in: flags, defaultValue: 8.0),
+        abortOnStdinEOF: flags.contains("--abort-on-stdin-eof")
+    )
+    let outcome = PmsetExecEngine.run(
+        config: config,
+        isCancelled: { gPmsetExecTerminated != 0 },
+        isStdinEOF: { PowerGuardLock.isPipeClosed(STDIN_FILENO) },
+        runCommand: { args, timeout in
+            // R6-1 / R7-1: Never signal/kill `sudo` while supervising ANY `pmset` write (ON,
+            // normal OFF, or compensating OFF); wait patiently until `sudo` exits naturally so
+            // root `pmset` finishes before `pmset -g` readback and `flock` release.
+            let res = PowerGuardProcess.spawnAndWait(
+                executablePath: "/usr/bin/sudo",
+                arguments: ["-n", "/usr/bin/pmset"] + args,
+                timeout: timeout,
+                captureStdout: false,
+                inheritStderr: true,
+                waitWithoutSignalingOnTimeout: true
+            )
+            return res.timedOut ? 124 : res.exitCode
+        },
+        readPmsetOutput: { timeout in
+            let res = PowerGuardProcess.spawnAndWait(
+                executablePath: "/usr/bin/pmset",
+                arguments: ["-g"],
+                timeout: timeout,
+                captureStdout: true,
+                inheritStderr: false
+            )
+            return (res.exitCode == 0 && !res.timedOut) ? res.stdout : nil
+        }
+    )
+    if !outcome.readbackStdout.isEmpty {
+        writeAllBytes(Array(outcome.readbackStdout), to: STDOUT_FILENO)
+    }
+    Darwin._exit(outcome.exitCode)
+}
+
+/// Internal zero-CPU Pipe-EOF crash watchdog invoked by Crisper before asserting global sleep
+/// disable state. Pre-opens `IOPMrootDomain` before emitting `READY\n` (R3-3), blocks in kernel
+/// `read(0, ...)` until parent exit/SIGKILL closes the pipe, then acquires the shared `flock`
+/// (retrying across bounded windows and NEVER racing unlocked) and runs Selector 12 clear +
+/// `sudo -n pmset -a disablesleep 0` + `pmset -g` verification via `posix_spawn` + `waitpid`
+/// while holding the lock until completion (R3-1).
+private func runCrashGuardIfRequested(arguments: [String]) {
+    guard arguments.first == "--crash-guard" else { return }
+    let flags = Array(arguments.dropFirst())
+    let resetPmset = flags.contains("--reset-pmset")
+    let lockPath = parseLockFlag(in: flags)
+
+    signal(SIGTERM) { _ in Darwin._exit(0) }
+    signal(SIGINT) { _ in Darwin._exit(0) }
+
+    // R3-3: Verify IOPMrootDomain is openable BEFORE advertising READY\n.
+    var rootDomainConn = openRootDomainConnection()
+    guard rootDomainConn != IO_OBJECT_NULL else {
+        Darwin._exit(1)
+    }
+    writeAllBytes(Array("READY\n".utf8), to: STDOUT_FILENO)
+
+    var buffer = [UInt8](repeating: 0, count: 64)
+    while true {
+        let count = Darwin.read(STDIN_FILENO, &buffer, buffer.count)
+        if count > 0 { continue }
+        if count < 0 && errno == EINTR { continue }
+        break
+    }
+
+    let recovery = CrashGuardRecoveryEngine.runEOFRecovery(
+        config: .init(lockPath: lockPath, resetPmset: resetPmset),
+        clearSelector12: { resetKernelClamshellSleepDisabled(conn: &rootDomainConn) },
+        runPmsetOff: {
+            // R7-1: Wait patiently for `sudo -n pmset -a disablesleep 0` to exit naturally
+            // inside flock before verifying with `pmset -g`.
+            PowerGuardProcess.spawnAndWait(
+                executablePath: "/usr/bin/sudo",
+                arguments: ["-n", "/usr/bin/pmset", "-a", "disablesleep", "0"],
+                timeout: 5.0,
+                captureStdout: false,
+                inheritStderr: false,
+                waitWithoutSignalingOnTimeout: true
+            ).exitCode
+        },
+        readSleepDisabled: {
+            let res = PowerGuardProcess.spawnAndWait(
+                executablePath: "/usr/bin/pmset",
+                arguments: ["-g"],
+                timeout: 2.0,
+                captureStdout: true,
+                inheritStderr: false
+            )
+            guard res.exitCode == 0, !res.timedOut,
+                  let text = String(data: res.stdout, encoding: .utf8) else {
+                return nil
+            }
+            return PowerGuardCommands.parseSleepDisabled(text)
+        }
+    )
+
+    if rootDomainConn != IO_OBJECT_NULL {
+        IOServiceClose(rootDomainConn)
+        rootDomainConn = IO_OBJECT_NULL
+    }
+    Darwin._exit((recovery.selector12Cleared && recovery.pmsetResetConfirmed) ? 0 : 1)
+}
+
+runPmsetExecIfRequested(arguments: Array(CommandLine.arguments.dropFirst()))
+runCrashGuardIfRequested(arguments: Array(CommandLine.arguments.dropFirst()))
+
 private struct ClientFailure: Error { let message: String }
 /// --json prints the server's reply as it came, for scripts and agents; without it,
 /// text for people (#227). After --, arguments are literal operands.
@@ -161,21 +382,10 @@ do {
     do {
         response = try receive(from: client)
     } catch {
-        switch request.command {
-        case .setHDR:
-            fail(
-                "HDR response timed out or was lost; \(brandForCrisper(CrispControlModel.hdrUncertainRecovery))",
-                code: 1
-            )
-        case .toggleDisplay:
-            fail("toggle response timed out or was lost; the display may already have changed state, "
-                 + "run 'display list' before retrying", code: 1)
-        case .setVirtualDisplay:
-            fail("virtual display response timed out or was lost; it may already have changed state, "
-                 + "run 'virtual list' before retrying", code: 1)
-        default:
-            throw error
+        if let recovery = CrispControlCLIModel.timeoutRecoveryMessage(for: request.command) {
+            fail(brandForCrisper(recovery), code: 1)
         }
+        throw error
     }
     switch CrispControlCLIModel.classify(response, for: request.command) {
     case .success:

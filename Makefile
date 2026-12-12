@@ -44,8 +44,9 @@ compile:
 	@echo "==> Compiling Crisper $(VERSION) -> ./Crisper-bin"
 	swiftc $(SWIFTC_FLAGS) $(SWIFT_SOURCES) -o Crisper-bin
 	@echo "==> Compiling crisperctl -> ./crisperctl-bin"
-	swiftc -O -swift-version 6 -target arm64-apple-macos14.0 \
+	swiftc -O -swift-version 6 -target arm64-apple-macos14.0 -framework IOKit \
 		Sources/crispctl/*.swift Crisp/Models/CrispControlModel.swift Crisp/Models/BrightnessKeySteps.swift \
+		Crisp/Models/PowerGuardLocking.swift \
 		-o crisperctl-bin
 	@echo "Done. ./Crisper-bin and ./crisperctl-bin built."
 
@@ -74,7 +75,8 @@ typecheck-x86:
 		-parse-as-library -import-objc-header Crisp/Crisp-Bridging-Header.h \
 		$(SWIFT_SOURCES)
 	swiftc -typecheck -target x86_64-apple-macos14.0 -swift-version 6 \
-		Sources/crispctl/*.swift Crisp/Models/CrispControlModel.swift Crisp/Models/BrightnessKeySteps.swift
+		Sources/crispctl/*.swift Crisp/Models/CrispControlModel.swift Crisp/Models/BrightnessKeySteps.swift \
+		Crisp/Models/PowerGuardLocking.swift
 
 check: lint test typecheck-x86 loc-check
 	@echo "check passed: lint clean, tests green, x86_64 slice typechecks, localization keys complete"

@@ -5,8 +5,6 @@ import IOKit
 import IOKit.ps
 import os.log
 
-private let kIOPMMessageClamshellStateChangeCode: UInt32 = 0xE000_0100
-
 private func powerSourceNotificationCallback(_ context: UnsafeMutableRawPointer?) {
     guard let context else { return }
     let monitor = Unmanaged<PowerAndTopologyMonitor>.fromOpaque(context).takeUnretainedValue()
@@ -101,7 +99,7 @@ final class PowerAndTopologyMonitor {
 
     private(set) var areScreensAsleep = false
     private var lastKnownClamshellClosed: Bool?
-    private var lastKnownOnACPower: Bool?
+    private var lastKnownPowerSource: PowerSourceState?
 
     func start(handlers: Handlers, enableFallbackPolling: Bool = true) {
         self.handlers = handlers
@@ -113,7 +111,7 @@ final class PowerAndTopologyMonitor {
         isStarted = true
         areScreensAsleep = false
         lastKnownClamshellClosed = Self.readIsClamshellClosed()
-        lastKnownOnACPower = Self.readIsOnACPower()
+        lastKnownPowerSource = Self.readPowerSourceState()
 
         let ctx = Unmanaged.passUnretained(self).toOpaque()
         callbackContext = ctx
@@ -290,7 +288,7 @@ final class PowerAndTopologyMonitor {
         softDisconnectedUUIDs: Set<String>,
         softDisconnectedExternalCount: Int = 0
     ) -> SmartVirtualDisplayInput {
-        let onAC = Self.readIsOnACPower()
+        let powerSource = Self.readPowerSourceState()
         let clamshellClosed = Self.readIsClamshellClosed()
         let cg = Self.countCoreGraphicsPhysicalDisplays(
             isVirtualDisplay: isVirtualDisplay,
@@ -305,21 +303,41 @@ final class PowerAndTopologyMonitor {
         )
 
         return SmartVirtualDisplayInput(
-            isOnACPower: onAC,
+            powerSource: powerSource,
             isClamshellClosed: clamshellClosed,
             activePhysicalExternalCount: activePhysicalExternalCount,
             activeBuiltinCount: cg.builtin
         )
     }
 
+    /// True when this Mac has an internal battery (MacBook), false on desktop Macs.
+    static let hasInternalBattery: Bool = {
+        let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleSmartBattery"))
+        guard service != IO_OBJECT_NULL else { return false }
+        IOObjectRelease(service)
+        return true
+    }()
+
+    /// Reads the current providing power source conservatively. On battery-equipped laptops,
+    /// transient IOKit read failures return `.unknown` instead of assuming AC power.
+    static func readPowerSourceState() -> PowerSourceState {
+        let sourceType: String?
+        if let blob = IOPSCopyPowerSourcesInfo()?.takeRetainedValue() {
+            sourceType = IOPSGetProvidingPowerSourceType(blob)?.takeUnretainedValue() as String?
+        } else {
+            sourceType = nil
+        }
+        return RootDomainInterestPolicy.resolvePowerSourceState(
+            providingSourceType: sourceType,
+            hasInternalBattery: hasInternalBattery,
+            acPowerKey: kIOPMACPowerKey as String,
+            batteryPowerKey: kIOPMBatteryPowerKey as String,
+            upsPowerKey: kIOPMUPSPowerKey as String
+        )
+    }
+
     static func readIsOnACPower() -> Bool {
-        guard let blob = IOPSCopyPowerSourcesInfo()?.takeRetainedValue() else {
-            return true
-        }
-        guard let sourceType = IOPSGetProvidingPowerSourceType(blob)?.takeUnretainedValue() as String? else {
-            return true
-        }
-        return sourceType == (kIOPMACPowerKey as String)
+        readPowerSourceState() == .ac
     }
 
     /// Reads the MacBook's internal battery percentage (0...100), or `nil` on desktop Macs.
@@ -455,9 +473,9 @@ final class PowerAndTopologyMonitor {
     // MARK: - Event Dispatch
 
     fileprivate func handlePowerSourceChanged() {
-        let currentOnAC = Self.readIsOnACPower()
-        if lastKnownOnACPower != currentOnAC {
-            lastKnownOnACPower = currentOnAC
+        let currentSource = Self.readPowerSourceState()
+        if lastKnownPowerSource != currentSource {
+            lastKnownPowerSource = currentSource
             areScreensAsleep = false
             updateFallbackTimer()
         }
@@ -465,15 +483,17 @@ final class PowerAndTopologyMonitor {
     }
 
     fileprivate func handleRootDomainInterest(messageType: UInt32) {
-        guard messageType == kIOPMMessageClamshellStateChangeCode else { return }
-        let currentClosed = Self.readIsClamshellClosed()
-        if lastKnownClamshellClosed != currentClosed {
-            lastKnownClamshellClosed = currentClosed
-            areScreensAsleep = false
-            updateFallbackTimer()
-        }
-        handlers.onFastHardwareEvent()
-        handlers.onEvent("ClamshellStateChange", true, 150)
+        RootDomainInterestPolicy.dispatch(
+            messageType: messageType,
+            readClamshellClosed: Self.readIsClamshellClosed,
+            lastKnownClamshellClosed: &lastKnownClamshellClosed,
+            onClamshellChanged: {
+                areScreensAsleep = false
+                updateFallbackTimer()
+            },
+            onFastHardwareEvent: handlers.onFastHardwareEvent,
+            onEvent: handlers.onEvent
+        )
     }
 
     fileprivate func handleKernelFramebufferEvent() {

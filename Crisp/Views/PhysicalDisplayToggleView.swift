@@ -76,12 +76,14 @@ struct ReconnectDisplaysSection: View {
     @State private var busyUUIDs: Set<String> = []
 
     var body: some View {
-        if settings.showConnectionSwitches {
-            VStack(alignment: .leading, spacing: 0) {
+        let pendingRestores = service.pendingInputRestores.filter { pending in
+            !service.isDisconnected(uuid: pending.uuid)
+                && displayManager.displays.contains { $0.displayUUID == pending.uuid }
+        }
+        VStack(alignment: .leading, spacing: 0) {
+            if settings.showConnectionSwitches {
                 ForEach(service.reconnectable) { DisconnectedSwitchRow(record: $0) }
-            }
-        } else if !service.reconnectable.isEmpty {
-            VStack(alignment: .leading, spacing: 0) {
+            } else if !service.reconnectable.isEmpty {
                 Text("Disconnected")
                     .font(.caption)
                     .foregroundColor(.secondary)
@@ -93,24 +95,94 @@ struct ReconnectDisplaysSection: View {
                     DisconnectedDisplayRow(
                         record: record,
                         busy: busyUUIDs.contains(record.uuid),
-                        onReconnect: { reconnect(record) }
+                        onReconnect: { reconnect(uuid: record.uuid) }
+                    )
+                }
+            }
+
+            if !pendingRestores.isEmpty {
+                ForEach(pendingRestores) { pending in
+                    PendingInputRestoreRow(
+                        record: pending,
+                        busy: busyUUIDs.contains(pending.uuid),
+                        onRetry: { reconnect(uuid: pending.uuid) },
+                        onDismiss: { service.clearPendingInputRestore(uuid: pending.uuid) }
                     )
                 }
             }
         }
     }
 
-    private func reconnect(_ record: PhysicalDisplayToggleService.DisconnectedDisplay) {
-        guard !busyUUIDs.contains(record.uuid) else { return }
-        busyUUIDs.insert(record.uuid)
+    private func reconnect(uuid: String) {
+        guard !busyUUIDs.contains(uuid) else { return }
+        busyUUIDs.insert(uuid)
         Task { @MainActor in
-            ConnectionErrors.shared.clear(record.uuid)
-            let result = await InputSwitchService.shared.reconnect(uuid: record.uuid)
+            ConnectionErrors.shared.clear(uuid)
+            let result = await InputSwitchService.shared.reconnect(uuid: uuid)
             displayManager.refreshDisplays()
             if case .failure(let error) = result {
-                ConnectionErrors.shared.show(error.description, for: record.uuid)
+                ConnectionErrors.shared.show(error.description, for: uuid)
             }
-            busyUUIDs.remove(record.uuid)
+            busyUUIDs.remove(uuid)
+        }
+    }
+}
+
+/// Retry row for a display that is back online in macOS whose DDC input switch back to the Mac
+/// failed during reconnect (P1-6).
+private struct PendingInputRestoreRow: View {
+    let record: PhysicalDisplayReconnectPolicy.PendingInputRestore
+    let busy: Bool
+    let onRetry: () -> Void
+    let onDismiss: () -> Void
+    @State private var isHovered = false
+    @ObservedObject private var errors = ConnectionErrors.shared
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 8) {
+                MenuItemIcon(systemName: "arrow.uturn.backward.circle", color: .orange, active: false)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(verbatim: record.name).font(.body).lineLimit(1)
+                    Text("Input switch back to Mac pending")
+                        .font(.caption2).foregroundColor(.secondary)
+                }
+                Spacer()
+                if busy {
+                    ProgressView().scaleEffect(0.6).frame(width: 16, height: 16)
+                } else {
+                    Text("Retry Input")
+                        .font(.caption).fontWeight(.medium)
+                        .foregroundColor(.accentColor)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4)
+                        .background(
+                            Capsule().fill(Color.accentColor.opacity(isHovered ? 0.22 : 0.12))
+                        )
+                    Button(action: onDismiss) {
+                        Image(systemName: "xmark")
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Dismiss")
+                }
+            }
+
+            if let message = errors.messages[record.uuid] {
+                Text(verbatim: message)
+                    .font(.caption)
+                    .foregroundStyle(.red)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 3)
+        .menuRowHover(isHovered)
+        .contentShape(Rectangle())
+        .onHover { isHovered = $0 }
+        .onTapGesture {
+            guard PanelOpenGuard.allowsActivation, !busy else { return }
+            onRetry()
         }
     }
 }

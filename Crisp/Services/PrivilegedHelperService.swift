@@ -41,9 +41,43 @@ final class PrivilegedHelperService: ObservableObject {
 
     private var busyCount = 0
     private nonisolated static let log = Logger(subsystem: "com.crisp.app", category: "privileged")
+    nonisolated static let inFlightPmsetRegistry = InFlightProcessRegistry()
+    nonisolated static let sleepDisableLockPath = SleepDisableMarkerStore.default.lockURL.path
 
     private init() {
         refreshStatus()
+    }
+
+    /// Reversible drain used by `applicationShouldTerminate` (R4-1 / R4-6): signals pending ON
+    /// slots with stdin EOF + `SIGTERM` (never `SIGKILL`) without sealing the registry.
+    @discardableResult
+    nonisolated static func drainPendingOnWithoutSealingSync(timeout: TimeInterval = 0.6) -> Bool {
+        inFlightPmsetRegistry.drainPendingOnWithoutSealingSync(timeout: timeout)
+    }
+
+    /// Atomically seals the registry against new `pmset` launches, signals any in-flight
+    /// `pmset -a disablesleep 1` write (never `SIGKILL`ing lock-holding executors), and waits
+    /// (bounded) for all reserved/running slots to finish before final OFF (R2-1 / R4-1).
+    @discardableResult
+    nonisolated static func drainOrAbortInFlightPmsetSync(timeout: TimeInterval = 0.6) -> Bool {
+        inFlightPmsetRegistry.sealAndDrainOrAbortSync(timeout: timeout)
+    }
+
+    /// Prompts for one-time administrator authorization without executing a `pmset` command,
+    /// allowing `ClamshellSleepController` to re-verify sleep/shutdown barriers before launching ON (R2-2).
+    func ensureAuthorizationForClosedDisplay() async -> Result<Void, PrivilegedHelperError> {
+        refreshStatus()
+        if isAuthorized {
+            return .success(())
+        }
+        beginBusy()
+        lastError = nil
+        defer { endBusy() }
+        let result = await performInstall()
+        if case let .failure(error) = result {
+            recordFailure(error, shouldRecord: true, ignoreCancellation: true)
+        }
+        return result
     }
 
     private func beginBusy() {
@@ -114,7 +148,9 @@ final class PrivilegedHelperService: ObservableObject {
     func execute(
         _ action: PrivilegedAction,
         promptIfNeeded: Bool = true,
-        recordError: Bool = true
+        recordError: Bool = true,
+        shouldProceed: (@MainActor () -> Bool)? = nil,
+        expectedOnEpoch: UInt64? = nil
     ) async -> Result<Void, PrivilegedHelperError> {
         guard PrivilegedHelperCommand.isAllowedAction(action.executablePath, arguments: action.arguments) else {
             recordFailure(.disallowedCommand, shouldRecord: recordError)
@@ -141,7 +177,14 @@ final class PrivilegedHelperService: ObservableObject {
             installedThisCall = true
         }
 
-        let firstResult = await Self.runSudoNonInteractive(arguments: action.sudoArguments)
+        if let shouldProceed, !shouldProceed() {
+            return .failure(.authorizationCancelled)
+        }
+
+        let firstResult = await Self.runPrivilegedActionNonInteractive(
+            action: action,
+            expectedOnEpoch: expectedOnEpoch
+        )
         if case .success = firstResult {
             return .success(())
         }
@@ -151,7 +194,12 @@ final class PrivilegedHelperService: ObservableObject {
            promptIfNeeded,
            !installedThisCall,
            Self.indicatesMissingPasswordlessGrant(error) {
-            return await reinstallAndRetry(action: action, recordError: recordError)
+            return await reinstallAndRetry(
+                action: action,
+                recordError: recordError,
+                shouldProceed: shouldProceed,
+                expectedOnEpoch: expectedOnEpoch
+            )
         }
 
         if case let .failure(error) = firstResult {
@@ -162,13 +210,21 @@ final class PrivilegedHelperService: ObservableObject {
 
     private func reinstallAndRetry(
         action: PrivilegedAction,
-        recordError: Bool
+        recordError: Bool,
+        shouldProceed: (@MainActor () -> Bool)?,
+        expectedOnEpoch: UInt64?
     ) async -> Result<Void, PrivilegedHelperError> {
         if case let .failure(authError) = await performInstall() {
             recordFailure(authError, shouldRecord: recordError, ignoreCancellation: true)
             return .failure(authError)
         }
-        let retryResult = await Self.runSudoNonInteractive(arguments: action.sudoArguments)
+        if let shouldProceed, !shouldProceed() {
+            return .failure(.authorizationCancelled)
+        }
+        let retryResult = await Self.runPrivilegedActionNonInteractive(
+            action: action,
+            expectedOnEpoch: expectedOnEpoch
+        )
         if case let .failure(retryError) = retryResult {
             recordFailure(retryError, shouldRecord: recordError)
         }
@@ -188,8 +244,20 @@ final class PrivilegedHelperService: ObservableObject {
         }
     }
 
+    /// Executes an administrator shell script off `@MainActor` with parallel pipe draining,
+    /// panel auto-dismiss suppression, and a bounded wall-clock timeout. Shared by
+    /// `PrivilegedHelperService`, `HiDPIService`, and `CrispctlInstaller`.
+    func runAdministratorShellScript(
+        _ shellScript: String,
+        timeout: TimeInterval = 120.0
+    ) async -> Result<Void, PrivilegedHelperError> {
+        await runAppleScript(shellScript, timeout: timeout)
+    }
+
     /// Synchronous, bounded-timeout execution reserved for app termination teardown so
     /// `applicationWillTerminate` can reliably restore `pmset -a disablesleep 0` without hanging.
+    /// Routes `setSleepDisabled` through bundled `crisperctl --pmset-exec` so the helper child
+    /// owns `flock(LOCK_EX)` through write + readback (R3-1).
     nonisolated static func executeSyncWithTimeout(
         _ action: PrivilegedAction,
         timeout: TimeInterval = 1.5
@@ -197,67 +265,83 @@ final class PrivilegedHelperService: ObservableObject {
         guard PrivilegedHelperCommand.isAllowedAction(action.executablePath, arguments: action.arguments) else {
             return false
         }
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/sudo")
-        process.arguments = action.sudoArguments
-        process.standardInput = FileHandle.nullDevice
-        process.standardOutput = FileHandle.nullDevice
-        process.standardError = FileHandle.nullDevice
-        process.environment = ["PATH": "/usr/bin:/bin:/usr/sbin:/sbin"]
+        let boundedTimeout = max(0.1, timeout)
+        let request: SubprocessRequest
+        var verifyInLockOffReadback = false
+        if case let .setSleepDisabled(disableSleep) = action {
+            if let helperPath = SleepDisableCrashGuard.resolveBundledCrisperctlPath() {
+                request = makePmsetExecRequest(
+                    helperPath: helperPath,
+                    arguments: action.arguments,
+                    disableSleep: disableSleep,
+                    timeout: boundedTimeout,
+                    captureOutput: !disableSleep
+                )
+                verifyInLockOffReadback = !disableSleep
+            } else if disableSleep {
+                return false
+            } else {
+                request = SubprocessRequest(
+                    executablePath: "/usr/bin/sudo",
+                    arguments: action.sudoArguments,
+                    timeout: boundedTimeout,
+                    captureOutput: false,
+                    exclusiveLockPath: Self.sleepDisableLockPath,
+                    exclusiveLockTimeout: min(max(0.2, boundedTimeout), 1.5)
+                )
+            }
+        } else {
+            request = SubprocessRequest(
+                executablePath: "/usr/bin/sudo",
+                arguments: action.sudoArguments,
+                timeout: boundedTimeout,
+                captureOutput: false
+            )
+        }
 
-        do {
-            try process.run()
-        } catch {
-            Self.log.error("sync sudo -n launch failed: \(error.localizedDescription, privacy: .public)")
+        let output = SubprocessRunner.runSync(request)
+        if output.timedOut {
+            Self.log.error("sync privileged command timed out after \(timeout, privacy: .public)s")
             return false
         }
-
-        let deadline = Date().addingTimeInterval(max(0.1, timeout))
-        while process.isRunning && Date() < deadline {
-            Thread.sleep(forTimeInterval: 0.01)
-        }
-        if process.isRunning {
-            process.terminate()
-            let termDeadline = Date().addingTimeInterval(0.2)
-            while process.isRunning && Date() < termDeadline {
-                Thread.sleep(forTimeInterval: 0.01)
-            }
-            if process.isRunning {
-                kill(process.processIdentifier, SIGKILL)
-            }
-            process.waitUntilExit()
-            Self.log.error("sync sudo -n timed out after \(timeout, privacy: .public)s")
+        if let launchError = output.launchError {
+            Self.log.error("sync privileged command launch failed: \(launchError, privacy: .public)")
             return false
         }
-        process.waitUntilExit()
-        return process.terminationStatus == 0
+        guard output.succeeded else { return false }
+        if verifyInLockOffReadback {
+            return PrivilegedHelperCommand.parseSleepDisabledFromPmsetOutput(output.stdoutText) == false
+        }
+        return true
     }
 
-    /// Reads the live macOS `SleepDisabled` value from `/usr/bin/pmset -g` off `@MainActor`.
-    nonisolated static func readSystemSleepDisabled() async -> Bool? {
-        await Task.detached(priority: .utility) {
-            let process = Process()
-            let stdoutPipe = Pipe()
-            process.executableURL = URL(fileURLWithPath: "/usr/bin/pmset")
-            process.arguments = ["-g"]
-            process.standardInput = FileHandle.nullDevice
-            process.standardOutput = stdoutPipe
-            process.standardError = FileHandle.nullDevice
-            process.environment = ["PATH": "/usr/bin:/bin:/usr/sbin:/sbin"]
+    /// Reads the live macOS `SleepDisabled` value from `/usr/bin/pmset -g` off `@MainActor`
+    /// with a bounded wall-clock timeout and parallel pipe draining.
+    nonisolated static func readSystemSleepDisabled(timeout: TimeInterval = 2.0) async -> Bool? {
+        let output = await SubprocessRunner.run(
+            SubprocessRequest(
+                executablePath: "/usr/bin/pmset",
+                arguments: ["-g"],
+                timeout: max(0.1, timeout),
+                captureOutput: true
+            )
+        )
+        guard output.succeeded else { return nil }
+        return PrivilegedHelperCommand.parseSleepDisabledFromPmsetOutput(output.stdoutText)
+    }
 
-            do {
-                try process.run()
-            } catch {
-                return nil
-            }
-            let data = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
-            process.waitUntilExit()
-            guard process.terminationStatus == 0,
-                  let text = String(data: data, encoding: .utf8) else {
-                return nil
-            }
-            return PrivilegedHelperCommand.parseSleepDisabledFromPmsetOutput(text)
-        }.value
+    /// Synchronous bounded-timeout readback of `/usr/bin/pmset -g` for termination verification.
+    nonisolated static func readSystemSleepDisabledSync(timeout: TimeInterval = 1.0) -> Bool? {
+        let output = SubprocessRunner.runSync(
+            SubprocessRequest(
+                executablePath: "/usr/bin/pmset",
+                arguments: ["-g"],
+                timeout: max(0.1, timeout),
+                captureOutput: true
+            )
+        )
+        guard output.succeeded else { return nil }
+        return PrivilegedHelperCommand.parseSleepDisabledFromPmsetOutput(output.stdoutText)
     }
 
     nonisolated static func isMissingAuthorizationError(_ error: PrivilegedHelperError) -> Bool {
@@ -282,15 +366,27 @@ final class PrivilegedHelperService: ObservableObject {
 
     private func finishUninstallAuthorization() async -> Bool {
         defer { endBusy() }
-        // Restore pmset disablesleep 0 BEFORE removing sudoers so we never strand sleep disabled.
-        await ClamshellGuardService.shared.prepareForAuthorizationRemoval()
+        // P1-1: Must confirm SleepDisabled == 0 via pmset -g BEFORE removing sudoers;
+        // if restoration cannot be confirmed, refuse to revoke authorization so Crisper
+        // retains passwordless recovery access and keeps CrashGuard armed.
+        let prepResult = await ClamshellGuardService.shared.prepareForAuthorizationRemoval()
+        if case let .failure(prepError) = prepResult {
+            ClamshellGuardService.shared.finishAuthorizationRemoval(succeeded: false)
+            let detail = prepError.localizedDescription
+            lastError = String(
+                localized: "Could not restore normal sleep (SleepDisabled=0), so authorization was kept: \(detail)"
+            )
+            Self.log.error("Refused to uninstall sudoers because SleepDisabled=0 was not confirmed: \(detail, privacy: .public)")
+            return false
+        }
         let result = await runAppleScript(PrivilegedHelperCommand.uninstallShellScript())
         refreshStatus()
         switch result {
         case .success:
-            ClamshellGuardService.shared.handleAuthorizationUpdated()
+            ClamshellGuardService.shared.finishAuthorizationRemoval(succeeded: !isAuthorized)
             return !isAuthorized
         case let .failure(error):
+            ClamshellGuardService.shared.finishAuthorizationRemoval(succeeded: false)
             lastError = error == .authorizationCancelled ? nil : error.localizedDescription
             return false
         }
@@ -309,7 +405,10 @@ final class PrivilegedHelperService: ObservableObject {
         }
     }
 
-    private func runAppleScript(_ shellScript: String) async -> Result<Void, PrivilegedHelperError> {
+    private func runAppleScript(
+        _ shellScript: String,
+        timeout: TimeInterval = 120.0
+    ) async -> Result<Void, PrivilegedHelperError> {
         let escaped = PrivilegedHelperCommand.appleScriptLiteral(shellScript)
         let source = "do shell script \"\(escaped)\" with administrator privileges\n"
 
@@ -326,52 +425,44 @@ final class PrivilegedHelperService: ObservableObject {
             }
         }
 
-        return await Self.runOsascriptOffMain(source: source)
+        return await Self.runOsascriptOffMain(source: source, timeout: timeout)
     }
 
     private nonisolated static func runOsascriptOffMain(
-        source: String
+        source: String,
+        timeout: TimeInterval = 120.0
     ) async -> Result<Void, PrivilegedHelperError> {
-        await Task.detached(priority: .userInitiated) {
-            let process = Process()
-            let stdinPipe = Pipe()
-            let stdoutPipe = Pipe()
-            let stderrPipe = Pipe()
-
-            process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-            process.arguments = ["-"]
-            process.standardInput = stdinPipe
-            process.standardOutput = stdoutPipe
-            process.standardError = stderrPipe
-            process.environment = ["PATH": "/usr/bin:/bin:/usr/sbin:/sbin"]
-
-            do {
-                try process.run()
-            } catch {
-                return .failure(.authorizationFailed(error.localizedDescription))
-            }
-
-            stdinPipe.fileHandleForWriting.write(Data(source.utf8))
-            try? stdinPipe.fileHandleForWriting.close()
-
-            let stderrData = stderrPipe.fileHandleForReading.readDataToEndOfFile()
-            _ = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
-            process.waitUntilExit()
-
-            if process.terminationStatus == 0 {
-                return .success(())
-            }
-            let message = (String(data: stderrData, encoding: .utf8) ?? "")
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            if message.contains("(-128)") || message.localizedCaseInsensitiveContains("cancel") {
-                return .failure(.authorizationCancelled)
-            }
-            let display = message.isEmpty
-                ? String(localized: "Exit status \(process.terminationStatus)")
-                : message
-            Self.log.error("Administrator script failed: \(display, privacy: .public)")
-            return .failure(.authorizationFailed(display))
-        }.value
+        let output = await SubprocessRunner.run(
+            SubprocessRequest(
+                executablePath: "/usr/bin/osascript",
+                arguments: ["-"],
+                stdinData: Data(source.utf8),
+                timeout: timeout,
+                captureOutput: true
+            )
+        )
+        if let launchError = output.launchError {
+            return .failure(.authorizationFailed(launchError))
+        }
+        if output.timedOut {
+            Self.log.error("Administrator script timed out after \(timeout, privacy: .public)s")
+            return .failure(.authorizationFailed(String(localized: "Administrator prompt timed out.")))
+        }
+        if output.cancelled {
+            return .failure(.authorizationCancelled)
+        }
+        if output.succeeded {
+            return .success(())
+        }
+        let message = output.stderrText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if message.contains("(-128)") || message.localizedCaseInsensitiveContains("cancel") {
+            return .failure(.authorizationCancelled)
+        }
+        let display = message.isEmpty
+            ? String(localized: "Exit status \(output.exitCode)")
+            : message
+        Self.log.error("Administrator script failed: \(display, privacy: .public)")
+        return .failure(.authorizationFailed(display))
     }
 
     nonisolated static func indicatesMissingPasswordlessGrant(_ error: PrivilegedHelperError) -> Bool {
@@ -380,38 +471,99 @@ final class PrivilegedHelperService: ObservableObject {
             || message.localizedCaseInsensitiveContains("not allowed to execute")
     }
 
-    private nonisolated static func runSudoNonInteractive(
-        arguments: [String]
+    private nonisolated static func makePmsetExecRequest(
+        helperPath: String,
+        arguments: [String],
+        disableSleep: Bool,
+        timeout: TimeInterval,
+        captureOutput: Bool
+    ) -> SubprocessRequest {
+        let lockTimeout = min(3.0, max(0.2, timeout))
+        var helperArgs = [
+            "--pmset-exec",
+            "--lock", Self.sleepDisableLockPath,
+            "--lock-timeout", String(format: "%.2f", lockTimeout),
+            "--timeout", String(format: "%.2f", timeout)
+        ]
+        if disableSleep {
+            helperArgs.append("--abort-on-stdin-eof")
+        }
+        helperArgs.append("--")
+        helperArgs.append(contentsOf: arguments)
+        return SubprocessRequest(
+            executablePath: helperPath,
+            arguments: helperArgs,
+            timeout: timeout + lockTimeout,
+            captureOutput: captureOutput,
+            exclusiveLockPath: nil,
+            preLaunchLockWaitPath: disableSleep ? Self.sleepDisableLockPath : nil,
+            exclusiveLockTimeout: lockTimeout,
+            keepStdinOpenUntilExit: disableSleep,
+            allowForceKill: false
+        )
+    }
+
+    private nonisolated static func runPrivilegedActionNonInteractive(
+        action: PrivilegedAction,
+        timeout: TimeInterval = 8.0,
+        expectedOnEpoch: UInt64? = nil
     ) async -> Result<Void, PrivilegedHelperError> {
-        await Task.detached(priority: .userInitiated) {
-            let process = Process()
-            let stderrPipe = Pipe()
-            let stdoutPipe = Pipe()
-
-            process.executableURL = URL(fileURLWithPath: "/usr/bin/sudo")
-            process.arguments = arguments
-            process.standardInput = FileHandle.nullDevice
-            process.standardOutput = stdoutPipe
-            process.standardError = stderrPipe
-            process.environment = ["PATH": "/usr/bin:/bin:/usr/sbin:/sbin"]
-
-            do {
-                try process.run()
-            } catch {
-                return .failure(.executionFailed(exitCode: -1, message: error.localizedDescription))
+        let isSleepDisableOn = (action == .setSleepDisabled(true))
+        let request: SubprocessRequest
+        if case let .setSleepDisabled(disableSleep) = action {
+            if let helperPath = SleepDisableCrashGuard.resolveBundledCrisperctlPath() {
+                request = makePmsetExecRequest(
+                    helperPath: helperPath,
+                    arguments: action.arguments,
+                    disableSleep: disableSleep,
+                    timeout: timeout,
+                    captureOutput: true
+                )
+            } else if disableSleep {
+                return .failure(.executionFailed(
+                    exitCode: -1,
+                    message: "Bundled crisperctl helper is unavailable for Closed-Display Mode."
+                ))
+            } else {
+                request = SubprocessRequest(
+                    executablePath: "/usr/bin/sudo",
+                    arguments: action.sudoArguments,
+                    timeout: timeout,
+                    captureOutput: true,
+                    exclusiveLockPath: Self.sleepDisableLockPath,
+                    exclusiveLockTimeout: 3.0
+                )
             }
+        } else {
+            request = SubprocessRequest(
+                executablePath: "/usr/bin/sudo",
+                arguments: action.sudoArguments,
+                timeout: timeout,
+                captureOutput: true
+            )
+        }
 
-            // Drain pipes before waiting so a chatty subprocess can never fill the pipe buffer.
-            let stderrData = stderrPipe.fileHandleForReading.readDataToEndOfFile()
-            _ = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
-            process.waitUntilExit()
-
-            if process.terminationStatus == 0 {
-                return .success(())
-            }
-            let message = String(data: stderrData, encoding: .utf8) ?? ""
-            Self.log.error("sudo -n failed (\(process.terminationStatus)): \(message, privacy: .public)")
-            return .failure(.executionFailed(exitCode: process.terminationStatus, message: message))
-        }.value
+        let output = await SubprocessRunner.run(
+            request,
+            registry: action.executablePath == "/usr/bin/pmset" ? inFlightPmsetRegistry : nil,
+            abortOnShutdown: isSleepDisableOn,
+            expectedOnEpoch: isSleepDisableOn ? expectedOnEpoch : nil
+        )
+        if let launchError = output.launchError {
+            return .failure(.executionFailed(exitCode: -1, message: launchError))
+        }
+        if output.timedOut {
+            Self.log.error("privileged command timed out after \(timeout, privacy: .public)s")
+            return .failure(.executionFailed(exitCode: -2, message: "Timed out waiting for sudo -n."))
+        }
+        if output.cancelled {
+            return .failure(.executionFailed(exitCode: -3, message: "Privileged command was cancelled."))
+        }
+        if output.succeeded {
+            return .success(())
+        }
+        let message = output.stderrText
+        Self.log.error("privileged command failed (\(output.exitCode)): \(message, privacy: .public)")
+        return .failure(.executionFailed(exitCode: output.exitCode, message: message))
     }
 }

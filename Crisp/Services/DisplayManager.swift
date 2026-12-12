@@ -89,6 +89,9 @@ class DisplayManager: ObservableObject {
     /// What each external display ID named at the last refresh, so only the IDs whose
     /// fingerprint actually changed invalidate their DDC transport (not an untouched display).
     private var externalChannelFingerprints: [CGDirectDisplayID: String] = [:]
+    /// Per-display delayed task registry so removed or UUID-reassigned displays cancel stale
+    /// brightness/gamma/DDC tasks immediately (P2-4).
+    private let displayTaskTracker = DisplayTaskTracker()
 
     // nonisolated(unsafe) so deinit (nonisolated in Swift 6) can access this.
     nonisolated(unsafe) private var callbackContext: UnsafeMutableRawPointer?
@@ -180,30 +183,30 @@ class DisplayManager: ObservableObject {
         invalidateDDCTopologyForChangedChannels(online: newIDSet)
 
         let removedIDs = currentIDs.subtracting(newIDSet)
-        removedIDs.forEach {
-            DDCService.shared.clearCache(for: $0)
-            BrightnessService.shared.invalidateDDCState(for: $0)
-            GammaService.shared.invalidate(for: $0)
-            BrightnessBoostService.shared.invalidate(for: $0)
-            VolumeService.shared.invalidate(for: $0)
-        }
+        removedIDs.forEach { invalidateRemovedOrReplacedDisplay($0) }
         // Checked against the online list, not removedIDs: the mirror virtual is never in
         // `displays`, so its death wouldn't show up there otherwise.
         MirroredModeService.shared.reconcile(online: newIDSet)
 
-        // Keep existing DisplayInfo objects to preserve @Published state.
+        // Keep existing DisplayInfo objects only when both displayID AND live UUID still match
+        // (detecting hotplug ID reuse within a single refresh tick).
         let existingByID = Dictionary(uniqueKeysWithValues: displays.map { ($0.displayID, $0) })
 
         var updatedDisplays: [DisplayInfo] = []
         var addedDisplays: [DisplayInfo] = []
+        var replacedIDs: Set<CGDirectDisplayID> = []
 
         for i in 0..<Int(displayCount) {
             let id = displayIDs[i]
             // A mirror virtual (#65) is a rendering trick, not a display: keep it out entirely.
             if MirroredModeService.isMirrorVirtual(id) { continue }
-            if let existing = existingByID[id] {
+            if let existing = existingByID[id], Self.liveDisplayUUID(for: id) == existing.displayUUID {
                 updatedDisplays.append(existing)
             } else {
+                if existingByID[id] != nil {
+                    replacedIDs.insert(id)
+                    invalidateRemovedOrReplacedDisplay(id)
+                }
                 let info = DisplayInfo(displayID: id)
                 updatedDisplays.append(info)
                 addedDisplays.append(info)
@@ -212,6 +215,7 @@ class DisplayManager: ObservableObject {
 
         displays = updatedDisplays
         DisplayManagerAccessor.shared.displays = updatedDisplays
+        displayTaskTracker.reconcile(onlineDisplays: updatedDisplays.map { ($0.displayID, $0.displayUUID) })
 
         // Reconcile any legacy CGDirectDisplayID-keyed gamma adjustment onto the stable
         // UUID key before anything below reapplies a saved adjustment (issue #32).
@@ -220,38 +224,11 @@ class DisplayManager: ObservableObject {
 
         // Only load details / refresh brightness for newly appeared displays
         for display in addedDisplays {
-            let isVirtual = VirtualDisplayService.shared.isVirtualDisplay(display.displayID)
-            if !isVirtual {
-                Task { await BrightnessService.shared.refreshBrightness(for: display) }
-                VolumeService.shared.refreshVolume(for: display)
-                // Monitors often answer DDC with garbage for the first seconds after link
-                // training, and a failed connect-time read has no other retry; a delayed
-                // re-read heals a stale slider seed (no-op if the first read was fine).
-                if !display.isBuiltin {
-                    Task {
-                        try? await Task.sleep(nanoseconds: 3_000_000_000)
-                        await BrightnessService.shared.refreshBrightness(for: display)
-                        VolumeService.shared.refreshVolume(for: display)
-                    }
-                }
-            }
-            Task {
-                await display.loadDetails()
-                if !display.isBuiltin {
-                    await self.autoEnableHiDPIIfNeeded(for: display)
-                    await MirroredModeService.shared.reapplySaved(for: display)
-                }
-            }
-            // Brief delay lets WindowServer settle before writing transfer tables.
-            Task { @MainActor in
-                try? await Task.sleep(nanoseconds: 300_000_000)
-                BrightnessService.shared.reapplySoftwareBrightnessIfNeeded(for: display)
-                GammaService.shared.reapplyIfNeeded(for: display)
-            }
+            scheduleTasksForAddedDisplay(display)
         }
 
         // Kept displays: only bounds/main flag, no DDC probe.
-        let keptIDs = currentIDs.intersection(newIDSet)
+        let keptIDs = currentIDs.intersection(newIDSet).subtracting(replacedIDs)
         for display in updatedDisplays where keptIDs.contains(display.displayID) {
             display.bounds = CGDisplayBounds(display.displayID)
             display.isMain = CGDisplayIsMain(display.displayID) != 0
@@ -294,14 +271,101 @@ class DisplayManager: ObservableObject {
         // Installs the dense smooth-scaling ladder directly (not just coarse HiDPI), since the
         // admin prompt is the one interruption. Panel-space dims: the plist is rotation-blind.
         let (panelW, panelH) = display.panelNativeResolution
-        let err = HiDPIService.shared.enableSmoothScaling(
+        let err = await HiDPIService.shared.enableSmoothScaling(
             vendor: vendor, product: product, nativeWidth: panelW, nativeHeight: panelH)
 
         if err == nil {
+            // R2-4: Re-verify the target display is still online with the same UUID after the
+            // async administrator authorization prompt returns before blinking its framebuffer.
+            guard !Task.isCancelled,
+                  self.isDisplayStillCurrent(id: display.displayID, uuid: display.displayUUID) else {
+                return
+            }
             await PhysicalDisplayToggleService.shared.softReconnect(display)
+            guard !Task.isCancelled,
+                  self.displays.contains(where: { $0.displayUUID == display.displayUUID }) else {
+                return
+            }
             HiDPIService.shared.refreshModes(for: display)
             await display.loadDetails()
         }
+    }
+
+    private func invalidateRemovedOrReplacedDisplay(_ displayID: CGDirectDisplayID) {
+        displayTaskTracker.cancel(for: displayID)
+        DDCService.shared.clearCache(for: displayID)
+        BrightnessService.shared.invalidateDDCState(for: displayID)
+        GammaService.shared.invalidate(for: displayID)
+        BrightnessBoostService.shared.invalidate(for: displayID)
+        VolumeService.shared.invalidate(for: displayID)
+    }
+
+    private func scheduleTasksForAddedDisplay(_ display: DisplayInfo) {
+        let displayID = display.displayID
+        let displayUUID = display.displayUUID
+        let isVirtual = VirtualDisplayService.shared.isVirtualDisplay(displayID)
+        if !isVirtual {
+            let immediateRefresh = Task { @MainActor [weak self] in
+                guard let self, self.isDisplayStillCurrent(id: displayID, uuid: displayUUID) else { return }
+                await BrightnessService.shared.refreshBrightness(for: display)
+            }
+            displayTaskTracker.register(task: immediateRefresh, for: displayID, uuid: displayUUID)
+            VolumeService.shared.refreshVolume(for: display)
+            // Monitors often answer DDC with garbage for the first seconds after link
+            // training, and a failed connect-time read has no other retry; a delayed
+            // re-read heals a stale slider seed (no-op if the first read was fine).
+            if !display.isBuiltin {
+                let delayedRefresh = Task { @MainActor [weak self] in
+                    try? await Task.sleep(nanoseconds: 3_000_000_000)
+                    guard let self, !Task.isCancelled,
+                          self.isDisplayStillCurrent(id: displayID, uuid: displayUUID) else { return }
+                    await BrightnessService.shared.refreshBrightness(for: display)
+                    guard !Task.isCancelled,
+                          self.isDisplayStillCurrent(id: displayID, uuid: displayUUID) else { return }
+                    VolumeService.shared.refreshVolume(for: display)
+                }
+                displayTaskTracker.register(task: delayedRefresh, for: displayID, uuid: displayUUID)
+            }
+        }
+        let detailsTask = Task { @MainActor [weak self] in
+            guard let self, !Task.isCancelled,
+                  self.isDisplayStillCurrent(id: displayID, uuid: displayUUID) else { return }
+            await display.loadDetails()
+            guard !Task.isCancelled,
+                  self.isDisplayStillCurrent(id: displayID, uuid: displayUUID) else { return }
+            if !display.isBuiltin {
+                await self.autoEnableHiDPIIfNeeded(for: display)
+                guard !Task.isCancelled,
+                      self.isDisplayStillCurrent(id: displayID, uuid: displayUUID) else { return }
+                await MirroredModeService.shared.reapplySaved(for: display)
+            }
+        }
+        displayTaskTracker.register(task: detailsTask, for: displayID, uuid: displayUUID)
+        // Brief delay lets WindowServer settle before writing transfer tables.
+        let settleTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 300_000_000)
+            guard let self, !Task.isCancelled,
+                  self.isDisplayStillCurrent(id: displayID, uuid: displayUUID) else { return }
+            BrightnessService.shared.reapplySoftwareBrightnessIfNeeded(for: display)
+            GammaService.shared.reapplyIfNeeded(for: display)
+        }
+        displayTaskTracker.register(task: settleTask, for: displayID, uuid: displayUUID)
+    }
+
+    private func isDisplayStillCurrent(id: CGDirectDisplayID, uuid: String) -> Bool {
+        DisplayTaskTracker.isDisplayStillCurrent(
+            id: id,
+            uuid: uuid,
+            onlineDisplays: displays.map { ($0.displayID, $0.displayUUID) }
+        )
+    }
+
+    private static func liveDisplayUUID(for displayID: CGDirectDisplayID) -> String {
+        if let cf = CGDisplayCreateUUIDFromDisplayID(displayID),
+           let str = CFUUIDCreateString(nil, cf.takeRetainedValue()) as String? {
+            return str
+        }
+        return "display-\(displayID)"
     }
 
     private func setupReconfigCallback() {
