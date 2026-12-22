@@ -122,11 +122,27 @@ struct SmartVirtualDisplayDecision: Equatable, Sendable {
 }
 
 enum SmartVirtualDisplayPolicy {
+    /// True for a display another app or macOS provides without a hardware pipe (remote-desktop
+    /// virtual screens and the like), judged from its CoreDisplay info dictionary. The virtual
+    /// flag alone is not enough: it also reads true on post-undock phantoms and on real monitors
+    /// mid re-enumeration, both of which have no product name.
+    static func isSoftwareDisplay(coreDisplayInfo info: [String: Any]?) -> Bool {
+        guard let info, info["kCGDisplayIsVirtualDevice"] as? Bool == true else { return false }
+        if let names = info["DisplayProductName"] as? [String: Any] {
+            return names.values.contains { ($0 as? String)?.isEmpty == false }
+        }
+        return (info["DisplayProductName"] as? String)?.isEmpty == false
+    }
+
+    /// The number of external displays the user can actually see. The kernel only knows about
+    /// hardware pipes, so its "nothing connected" overrules stale CoreGraphics entries but never
+    /// `cgSoftwareExternalCount`, the displays that have no pipe to begin with.
     static func resolveExternalPhysicalCount(
         cgOnlineExternalCount: Int,
         kernelExternalCount: Int?,
         softDisconnectedExternalCount: Int,
-        areScreensAsleep: Bool
+        areScreensAsleep: Bool,
+        cgSoftwareExternalCount: Int = 0
     ) -> Int {
         let cgCount = max(0, cgOnlineExternalCount)
         let softCount = max(0, softDisconnectedExternalCount)
@@ -137,7 +153,7 @@ enum SmartVirtualDisplayPolicy {
             return cgCount
         }
         if kernel <= 0 {
-            return 0
+            return max(0, cgSoftwareExternalCount)
         }
         if softCount == 0 {
             return max(cgCount, kernel)

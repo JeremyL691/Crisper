@@ -274,7 +274,8 @@ final class PowerAndTopologyMonitor {
     // MARK: - Live Sampling
 
     private struct CoreGraphicsPhysicalSnapshot {
-        let external: Int
+        let externalIDs: [CGDirectDisplayID]
+        var external: Int { externalIDs.count }
         let builtin: Int
         let anyPhysicalAsleep: Bool
     }
@@ -295,11 +296,14 @@ final class PowerAndTopologyMonitor {
             softDisconnectedUUIDs: softDisconnectedUUIDs
         )
         let kernelExt = Self.countKernelExternalDisplays()
+        // Only needed when the kernel reports no hardware; the dictionary lookup costs a few ms.
+        let softwareExternalCount = kernelExt == 0 ? cg.externalIDs.filter(Self.isSoftwareDisplay).count : 0
         let activePhysicalExternalCount = SmartVirtualDisplayPolicy.resolveExternalPhysicalCount(
             cgOnlineExternalCount: cg.external,
             kernelExternalCount: kernelExt,
             softDisconnectedExternalCount: softDisconnectedExternalCount,
-            areScreensAsleep: areScreensAsleep || cg.anyPhysicalAsleep
+            areScreensAsleep: areScreensAsleep || cg.anyPhysicalAsleep,
+            cgSoftwareExternalCount: softwareExternalCount
         )
 
         return SmartVirtualDisplayInput(
@@ -427,14 +431,14 @@ final class PowerAndTopologyMonitor {
     ) -> CoreGraphicsPhysicalSnapshot {
         var count: UInt32 = 0
         guard CGGetOnlineDisplayList(0, nil, &count) == .success, count > 0 else {
-            return CoreGraphicsPhysicalSnapshot(external: 0, builtin: 0, anyPhysicalAsleep: false)
+            return CoreGraphicsPhysicalSnapshot(externalIDs: [], builtin: 0, anyPhysicalAsleep: false)
         }
         var displayIDs = [CGDirectDisplayID](repeating: 0, count: Int(count))
         guard CGGetOnlineDisplayList(count, &displayIDs, &count) == .success else {
-            return CoreGraphicsPhysicalSnapshot(external: 0, builtin: 0, anyPhysicalAsleep: false)
+            return CoreGraphicsPhysicalSnapshot(externalIDs: [], builtin: 0, anyPhysicalAsleep: false)
         }
 
-        var extCount = 0
+        var externalIDs: [CGDirectDisplayID] = []
         var builtinCount = 0
         var anyPhysicalAsleep = false
         for id in displayIDs.prefix(Int(count)) {
@@ -455,14 +459,19 @@ final class PowerAndTopologyMonitor {
             // hardware monitors with unusual EDID vendor IDs are never rejected.
             if vendor == headlessFallbackVendor && model == headlessFallbackModel { continue }
             if vendor == 0 && model == 0 { continue }
-            extCount += 1
+            externalIDs.append(id)
             if CGDisplayIsAsleep(id) != 0 { anyPhysicalAsleep = true }
         }
         return CoreGraphicsPhysicalSnapshot(
-            external: extCount,
+            externalIDs: externalIDs,
             builtin: builtinCount,
             anyPhysicalAsleep: anyPhysicalAsleep
         )
+    }
+
+    private static func isSoftwareDisplay(_ displayID: CGDirectDisplayID) -> Bool {
+        let info = _CoreDisplayCreateInfoDictionary?(displayID)?.takeRetainedValue() as? [String: Any]
+        return SmartVirtualDisplayPolicy.isSoftwareDisplay(coreDisplayInfo: info)
     }
 
     private static func displayUUID(for displayID: CGDirectDisplayID) -> String? {
